@@ -1,6 +1,14 @@
 import React from "react";
 import { motion } from "motion/react";
-import { Pin, PinOff, Plus, Settings, X, Power, Layers } from "lucide-react";
+import {
+  PushPin,
+  PushPinSlash,
+  Plus,
+  Sliders,
+  X,
+  Power,
+  Stack,
+} from "@phosphor-icons/react";
 import type { DockAppGroup, Edge } from "../types";
 
 export type ContextMenuState =
@@ -50,11 +58,10 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
 
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const menuW = 200;
-  const menuH = 160;
-  const barClearance = isDocked ? 56 : 64;
+  const menuW = 216;
+  const menuH = 168;
+  const barClearance = isDocked ? 56 : 66;
 
-  // Always position the menu cleanly AWAY from the bar edge (never covering the bar itself)
   let posStyle: React.CSSProperties;
   if (edge === "bottom") {
     const left = Math.max(10, Math.min(menu.x - menuW / 2, vw - menuW - 10));
@@ -74,16 +81,25 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
     <motion.div
       ref={menuRef}
       initial={{ opacity: 0, scale: 0.94, y: edge === "top" ? -4 : 4 }}
-      animate={{ opacity: 1, scale: 1, y: 0 }}
-      exit={{ opacity: 0, scale: 0.94, y: edge === "top" ? -4 : 4 }}
-      transition={{ type: "spring", stiffness: 540, damping: 32 }}
+      animate={{
+        opacity: 1,
+        scale: 1,
+        y: 0,
+        transition: { duration: 0.24, ease: [0.02, 0.72, 0.15, 0.99] },
+      }}
+      exit={{
+        opacity: 0,
+        scale: 0.94,
+        y: edge === "top" ? -4 : 4,
+        transition: { duration: 0.22, ease: [0.43, 0.1, 0.43, 0.98] },
+      }}
       style={posStyle}
-      className="fixed z-50 w-[200px] p-1.5 rounded-xl borda-surface flex flex-col gap-0.5"
+      className="fixed z-50 w-[216px] p-1.5 rounded-2xl borda-surface flex flex-col gap-1"
       onContextMenu={(e) => e.preventDefault()}
     >
       {menu.kind === "app" ? (
         <>
-          <div className="px-2 py-1 text-[11px] font-medium text-zinc-400 truncate border-b border-white/[0.07] mb-0.5">
+          <div className="px-2.5 py-1.5 rounded-xl borda-card font-display text-[16px] leading-tight text-zinc-100 truncate">
             {menu.app.name}
           </div>
 
@@ -94,16 +110,16 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               else onPin(menu.app);
               onDismiss();
             }}
-            className="flex items-center gap-2 px-2 py-1.5 rounded-lg text-[12px] text-zinc-200 hover:bg-white/[0.09] hover:text-white cursor-pointer transition-colors"
+            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
           >
             {menu.app.isPinned ? (
               <>
-                <PinOff className="w-3.5 h-3.5 text-zinc-400" />
+                <PushPinSlash size={15} className="text-zinc-400" />
                 <span>Desafixar da Borda</span>
               </>
             ) : (
               <>
-                <Pin className="w-3.5 h-3.5 text-zinc-400" />
+                <PushPin size={15} className="text-zinc-400" />
                 <span>Fixar na Borda</span>
               </>
             )}
@@ -115,9 +131,9 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               onLaunchNew(menu.app);
               onDismiss();
             }}
-            className="flex items-center gap-2 px-2 py-1.5 rounded-lg text-[12px] text-zinc-200 hover:bg-white/[0.09] hover:text-white cursor-pointer transition-colors"
+            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
           >
-            <Plus className="w-3.5 h-3.5 text-zinc-400" />
+            <Plus size={15} className="text-zinc-400" />
             <span>Abrir nova janela</span>
           </button>
 
@@ -128,9 +144,9 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
                 onCloseAll(menu.app);
                 onDismiss();
               }}
-              className="flex items-center gap-2 px-2 py-1.5 rounded-lg text-[12px] text-red-300 hover:bg-red-500/15 hover:text-red-200 cursor-pointer transition-colors"
+              className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-red-300 hover:bg-red-500/15 hover:text-red-200 cursor-pointer transition-colors"
             >
-              <X className="w-3.5 h-3.5" />
+              <X size={15} />
               <span>
                 {menu.app.windows.length > 1
                   ? `Fechar ${menu.app.windows.length} janelas`
@@ -147,9 +163,9 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               onToggleMode();
               onDismiss();
             }}
-            className="flex items-center gap-2 px-2 py-1.5 rounded-lg text-[12px] text-zinc-200 hover:bg-white/[0.09] hover:text-white cursor-pointer transition-colors"
+            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
           >
-            <Layers className="w-3.5 h-3.5 text-zinc-400" />
+            <Stack size={15} className="text-zinc-400" />
             <span>{isDocked ? "Modo Pílula" : "Modo Barra Colada"}</span>
           </button>
 
@@ -159,13 +175,11 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               onOpenSettings();
               onDismiss();
             }}
-            className="flex items-center gap-2 px-2 py-1.5 rounded-lg text-[12px] text-zinc-200 hover:bg-white/[0.09] hover:text-white cursor-pointer transition-colors"
+            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
           >
-            <Settings className="w-3.5 h-3.5 text-zinc-400" />
-            <span>Configurações</span>
+            <Sliders size={15} className="text-zinc-400" />
+            <span>Personalizar Borda</span>
           </button>
-
-          <div className="my-0.5 h-px bg-white/[0.07]" />
 
           <button
             type="button"
@@ -173,9 +187,9 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               onQuit();
               onDismiss();
             }}
-            className="flex items-center gap-2 px-2 py-1.5 rounded-lg text-[12px] text-red-300 hover:bg-red-500/15 hover:text-red-200 cursor-pointer transition-colors"
+            className="mt-1 flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-red-300 hover:bg-red-500/15 hover:text-red-200 cursor-pointer transition-colors"
           >
-            <Power className="w-3.5 h-3.5" />
+            <Power size={15} />
             <span>Sair do Borda</span>
           </button>
         </>

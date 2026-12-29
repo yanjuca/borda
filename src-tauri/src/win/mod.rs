@@ -1,8 +1,13 @@
 pub mod audio;
 pub mod com;
 pub mod hit_test;
+pub mod hotkeys;
 pub mod icons;
+pub mod media;
 pub mod network;
+pub mod notifications;
+pub mod shell_hook;
+pub mod system;
 pub mod systray;
 pub mod taskbar;
 pub mod windows;

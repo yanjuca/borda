@@ -4,14 +4,17 @@ import { motion } from "motion/react";
 interface ClockButtonProps {
   isVertical: boolean;
   isActive: boolean;
+  showDate: boolean;
+  clock24h: boolean;
+  showSeconds: boolean;
   onClick: () => void;
 }
 
 /**
- * Isolated clock component so the 1-second timer never re-renders the dock or icons.
+ * Isolated clock trigger button — clean Rubik time with zero clutter.
  */
 export const ClockButton: React.FC<ClockButtonProps> = React.memo(
-  ({ isVertical, isActive, onClick }) => {
+  ({ isVertical, isActive, showDate, clock24h, showSeconds, onClick }) => {
     const [now, setNow] = useState(() => new Date());
 
     useEffect(() => {
@@ -19,33 +22,70 @@ export const ClockButton: React.FC<ClockButtonProps> = React.memo(
       return () => window.clearInterval(id);
     }, []);
 
-    const hoursStr = now.getHours().toString().padStart(2, "0");
+    const rawHours = now.getHours();
+    const displayHours = clock24h ? rawHours : rawHours % 12 || 12;
+    const hoursStr = displayHours.toString().padStart(2, "0");
     const minsStr = now.getMinutes().toString().padStart(2, "0");
+    const secsStr = now.getSeconds().toString().padStart(2, "0");
+    const ampm = rawHours >= 12 ? "PM" : "AM";
+
+    const dayNum = now.getDate().toString().padStart(2, "0");
+    const monthShort = now
+      .toLocaleDateString("pt-BR", { month: "short" })
+      .replace(".", "");
+    const weekdayShort = now
+      .toLocaleDateString("pt-BR", { weekday: "short" })
+      .replace(".", "");
 
     return (
       <motion.button
         whileTap={{ scale: 0.94 }}
         type="button"
         onClick={onClick}
-        className={`flex items-center justify-center rounded-lg transition-colors cursor-pointer tabular-nums font-medium ${
+        aria-label="Abrir notificações e calendário"
+        className={`flex items-center justify-center rounded-xl transition-colors cursor-pointer shrink-0 ${
           isVertical
-            ? "flex-col leading-none py-1 px-1.5 text-[11px] gap-0.5"
-            : "px-2 h-7 text-[12px]"
+            ? "flex-col leading-none py-1.5 px-1.5 gap-0.5 min-w-[38px]"
+            : "flex-row gap-2 px-2.5 h-8"
         } ${
           isActive
-            ? "bg-white/[0.15] text-white"
-            : "text-zinc-100 hover:bg-white/[0.08]"
+            ? "text-white opacity-100"
+            : "text-zinc-300 hover:text-white"
         }`}
       >
         {isVertical ? (
           <>
-            <span>{hoursStr}</span>
-            <span className="text-zinc-400">{minsStr}</span>
+            <span className="font-display font-medium text-[14px] leading-none text-white tabular-nums">
+              {hoursStr}
+            </span>
+            <span className="font-display font-medium text-[13px] leading-none text-zinc-400 tabular-nums">
+              {minsStr}
+            </span>
+            {showDate && (
+              <span className="text-[9px] font-medium text-zinc-500 uppercase mt-0.5 tabular-nums">
+                {dayNum} {monthShort.slice(0, 3)}
+              </span>
+            )}
           </>
         ) : (
-          <span>
-            {hoursStr}:{minsStr}
-          </span>
+          <>
+            <span className="font-display font-medium text-[15.5px] leading-none text-white tabular-nums">
+              {hoursStr}:{minsStr}
+              {showSeconds && (
+                <span className="text-zinc-500">:{secsStr}</span>
+              )}
+              {!clock24h && (
+                <span className="ml-1 font-sans text-[10px] font-medium text-zinc-400">
+                  {ampm}
+                </span>
+              )}
+            </span>
+            {showDate && (
+              <span className="text-[11px] text-zinc-400 capitalize tracking-tight">
+                {weekdayShort}, {dayNum} {monthShort}
+              </span>
+            )}
+          </>
         )}
       </motion.button>
     );

@@ -1,5 +1,21 @@
 @import "tailwindcss";
 
+:root {
+  --font-display: "Rubik", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+
+  --borda-surface-rgb: 0, 0, 0;
+  --borda-elevated-rgb: 10, 10, 12;
+  --borda-sidebar-rgb: 0, 0, 0;
+  --borda-border: #1b1b1f;
+  --borda-card-border: #16161a;
+  --borda-surface-opacity: 1;
+  --borda-accent: #f4f4f5;
+  --borda-accent-rgb: 244, 244, 245;
+  --borda-accent-fg: #000000;
+  --borda-radius: 16px;
+}
+
 @layer base {
   html,
   body,
@@ -10,35 +26,66 @@
     padding: 0;
     background: transparent !important;
     overflow: hidden;
-    font-family: "Segoe UI Variable Text", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
-    color: #f4f4f6;
+    color: #f4f4f5;
   }
 }
 
-/* Borda obsidian surface — inspired by Raycast & Notch Pixel */
+.font-display {
+  font-family: var(--font-display);
+  letter-spacing: -0.025em;
+}
+
+/* Pure OLED surface with crisp dark hairline borders */
 .borda-surface {
-  background: rgba(11, 11, 14, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(var(--borda-surface-rgb), var(--borda-surface-opacity));
+  border: 1px solid var(--borda-border);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    0 14px 36px rgba(0, 0, 0, 0.58),
-    0 3px 10px rgba(0, 0, 0, 0.42);
+    0 18px 44px rgba(0, 0, 0, 0.82),
+    0 4px 12px rgba(0, 0, 0, 0.65);
 }
 
 .borda-docked-surface {
-  background: rgba(11, 11, 14, 0.97);
-  border-color: rgba(255, 255, 255, 0.1);
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
+  background: rgba(var(--borda-surface-rgb), var(--borda-surface-opacity));
+  border: 1px solid var(--borda-border);
 }
 
-/* Tactile slider (Raycast-style) */
+/* Deep OLED elevated cards — dark borders, zero harsh white lines */
+.borda-card {
+  background: rgba(var(--borda-elevated-rgb), 0.96);
+  border: 1px solid var(--borda-card-border);
+}
+
+.borda-card-interactive {
+  background: rgba(var(--borda-elevated-rgb), 0.96);
+  border: 1px solid var(--borda-card-border);
+  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.borda-card-interactive:hover {
+  background: rgba(255, 255, 255, 0.055);
+  border-color: #27272c;
+}
+
+.borda-accent-tile {
+  background: rgba(var(--borda-accent-rgb), 0.13);
+  border: 1px solid rgba(var(--borda-accent-rgb), 0.34);
+  color: #ffffff;
+}
+
+.borda-accent-solid {
+  background: var(--borda-accent);
+  color: var(--borda-accent-fg);
+}
+
+/* Tactile OLED slider */
 input[type="range"].borda-slider {
   -webkit-appearance: none;
   appearance: none;
   height: 5px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.14);
+  background: #1b1b20;
   outline: none;
   cursor: pointer;
 }
@@ -46,12 +93,12 @@ input[type="range"].borda-slider {
 input[type="range"].borda-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
   border-radius: 999px;
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.25);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  background: var(--borda-accent);
+  border: 2px solid #000000;
+  box-shadow: 0 0 0 1px #2a2a30, 0 2px 6px rgba(0, 0, 0, 0.7);
   transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -63,7 +110,7 @@ input[type="range"].borda-slider::-webkit-slider-thumb:active {
   transform: scale(0.95);
 }
 
-/* Ultra-subtle custom scrollbar for expandable lists ONLY */
+/* Subtle OLED scrollbar */
 .borda-scroll::-webkit-scrollbar {
   width: 4px;
   height: 4px;
@@ -74,15 +121,14 @@ input[type="range"].borda-slider::-webkit-slider-thumb:active {
 }
 
 .borda-scroll::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
+  background: #232329;
   border-radius: 999px;
 }
 
 .borda-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
+  background: #35353e;
 }
 
-/* Hide scrollbars cleanly when needed on dense icon rows */
 .borda-no-scrollbar::-webkit-scrollbar {
   display: none;
 }

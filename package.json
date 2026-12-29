@@ -10,6 +10,9 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@fontsource/instrument-sans": "^6.0.0",
+    "@fontsource/rubik": "^6.0.0",
+    "@phosphor-icons/react": "^2.1.10",
     "@tauri-apps/api": "^2.5.0",
     "lucide-react": "^0.511.0",
     "motion": "^12.12.0",

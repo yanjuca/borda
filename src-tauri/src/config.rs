@@ -24,6 +24,7 @@ pub enum BarMode {
 pub enum PillScale {
     Compact,
     Normal,
+    Comfortable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +50,28 @@ pub struct BordaConfig {
     pub magnification: f32,
     pub pill_scale: PillScale,
     pub autostart: bool,
+    pub override_hotkeys: bool,
     pub pinned_apps: Vec<PinnedApp>,
+
+    // Appearance & Noctalia-inspired customization
+    pub theme_preset: String,
+    pub accent_color: String,
+    pub surface_opacity: f32,
+    pub corner_radius: u32,
+    pub floating_margin: u32,
+    pub show_clock_date: bool,
+    pub clock_24h: bool,
+    pub show_clock_seconds: bool,
+    pub swap_bar_ends: bool,
+    pub indicator_style: String,
+    pub hover_preview_delay_ms: u32,
+    pub control_center_tabs: String,
+    pub panel_layout: String,
+    pub cc_show_brightness: bool,
+    pub cc_show_bluetooth: bool,
+    pub cc_show_battery: bool,
+    pub cc_show_telemetry: bool,
+    pub cc_show_power: bool,
 }
 
 impl Default for BordaConfig {
@@ -63,7 +85,27 @@ impl Default for BordaConfig {
             magnification: 0.35,
             pill_scale: PillScale::Compact,
             autostart: true,
+            override_hotkeys: true,
             pinned_apps: Vec::new(),
+
+            theme_preset: "oled".to_string(),
+            accent_color: "#f4f4f5".to_string(),
+            surface_opacity: 1.0,
+            corner_radius: 16,
+            floating_margin: 10,
+            show_clock_date: false,
+            clock_24h: true,
+            show_clock_seconds: false,
+            swap_bar_ends: true,
+            indicator_style: "pill".to_string(),
+            hover_preview_delay_ms: 220,
+            control_center_tabs: "compact".to_string(),
+            panel_layout: "auto".to_string(),
+            cc_show_brightness: true,
+            cc_show_bluetooth: true,
+            cc_show_battery: true,
+            cc_show_telemetry: true,
+            cc_show_power: true,
         }
     }
 }

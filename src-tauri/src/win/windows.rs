@@ -56,6 +56,7 @@ pub struct WindowInfo {
     pub app_id: String,
     pub app_name: String,
     pub is_active: bool,
+    pub is_flashing: bool,
     pub is_minimized: bool,
     pub is_maximized: bool,
     pub on_primary_monitor: bool,
@@ -491,14 +492,16 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let win_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     let on_primary_monitor = win_mon == ctx.primary_mon;
 
+    let hwnd_u64 = hwnd.0 as usize as u64;
     ctx.windows.push(WindowInfo {
-        hwnd: hwnd.0 as usize as u64,
+        hwnd: hwnd_u64,
         title,
         pid,
         exe_path,
         app_id,
         app_name,
         is_active: hwnd == ctx.foreground_hwnd,
+        is_flashing: crate::win::shell_hook::is_hwnd_flashing(hwnd_u64),
         is_minimized,
         is_maximized: IsZoomed(hwnd).as_bool(),
         on_primary_monitor,
@@ -530,6 +533,7 @@ pub fn enumerate_windows(borda_hwnd: isize, monitor: &MonitorBounds) -> WindowSn
 
         let active_hwnds: HashSet<u64> = ctx.windows.iter().map(|w| w.hwnd).collect();
         prune_hwnd_cache(&active_hwnds);
+        crate::win::shell_hook::prune_flashing_hwnds(&active_hwnds);
 
         let is_fullscreen = detect_fullscreen(fg, borda_hwnd, primary_mon, monitor);
         let has_maximized = ctx

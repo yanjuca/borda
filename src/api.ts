@@ -3,8 +3,12 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AudioState,
   BordaConfig,
+  HotkeyPayload,
+  MediaState,
   NetworkState,
+  NotificationsState,
   RectF,
+  SystemOverview,
   TrayItem,
   VisibilityPayload,
   WindowSnapshot,
@@ -13,6 +17,8 @@ import type {
 export const api = {
   // Config
   getConfig: () => invoke<BordaConfig>("get_config"),
+  getConfigPath: () => invoke<string>("get_config_path_str"),
+  resetConfig: () => invoke<BordaConfig>("reset_config"),
   updateConfig: (newConfig: BordaConfig) =>
     invoke<BordaConfig>("update_config", { newConfig }),
   pinApp: (name: string, exePath: string) =>
@@ -20,6 +26,9 @@ export const api = {
   unpinApp: (id: string) => invoke<BordaConfig>("unpin_app", { id }),
   reorderPinnedApps: (orderedIds: string[]) =>
     invoke<BordaConfig>("reorder_pinned_apps", { orderedIds }),
+
+  // Dedicated Settings GUI Window
+  openSettingsWindow: () => invoke<void>("open_settings_window"),
 
   // Layout & Hit-testing (atomic rects + panel open state)
   reportInteractiveRects: (rects: RectF[], hasOpenPanel: boolean) =>
@@ -46,12 +55,64 @@ export const api = {
   setDefaultAudioDevice: (deviceId: string) =>
     invoke<void>("set_default_audio_device", { deviceId }),
 
+  // Media Player (Windows SMTC)
+  getMediaState: () => invoke<MediaState>("get_media_state"),
+  mediaCommand: (cmd: "play_pause" | "next" | "previous") =>
+    invoke<void>("media_command", { cmd }),
+
+  // Notifications
+  getNotifications: () => invoke<NotificationsState>("get_notifications"),
+  dismissNotification: (
+    id: string,
+    hwnd?: number | null,
+    toastId?: number | null,
+  ) =>
+    invoke<void>("dismiss_notification", {
+      id,
+      hwnd: hwnd ?? null,
+      toastId: toastId ?? null,
+    }),
+  activateNotification: (
+    id: string,
+    hwnd?: number | null,
+    toastId?: number | null,
+  ) =>
+    invoke<void>("activate_notification", {
+      id,
+      hwnd: hwnd ?? null,
+      toastId: toastId ?? null,
+    }),
+  clearAllNotifications: () => invoke<void>("clear_all_notifications"),
+
   // Network
   getNetworkState: () => invoke<NetworkState>("get_network_state"),
   openNetworkSettings: () => invoke<void>("open_network_settings"),
 
-  // System Tray
+  // System Control Center
+  getSystemOverview: () => invoke<SystemOverview>("get_system_overview"),
+  setBrightness: (level: number) => invoke<void>("set_brightness", { level }),
+  powerAction: (action: "lock" | "sleep" | "restart" | "shutdown") =>
+    invoke<void>("power_action", { action }),
+  openMsSettings: (uri: string) => invoke<void>("open_ms_settings", { uri }),
+  toggleRadio: (kind: "wifi" | "bluetooth") =>
+    invoke<boolean>("toggle_radio", { kind }),
+
+  // Real System Tray
   getSystrayItems: () => invoke<TrayItem[]>("get_systray_items"),
+  clickSystrayItem: (
+    id: string,
+    button: "left" | "right",
+    doubleClick: boolean,
+    pid: number,
+    exePath: string,
+  ) =>
+    invoke<void>("click_systray_item", {
+      id,
+      button,
+      doubleClick,
+      pid,
+      exePath,
+    }),
   activateSystrayItem: (pid: number, exePath: string) =>
     invoke<void>("activate_systray_item", { pid, exePath }),
   closeSystrayItem: (pid: number, exePath: string) =>
@@ -70,4 +131,8 @@ export const api = {
     listen<BordaConfig>("borda://config", (e) => cb(e.payload)),
   onDismiss: (cb: () => void): Promise<UnlistenFn> =>
     listen<void>("borda://dismiss", () => cb()),
+  onTray: (cb: (items: TrayItem[]) => void): Promise<UnlistenFn> =>
+    listen<TrayItem[]>("borda://tray", (e) => cb(e.payload)),
+  onHotkey: (cb: (payload: HotkeyPayload) => void): Promise<UnlistenFn> =>
+    listen<HotkeyPayload>("borda://hotkey", (e) => cb(e.payload)),
 };

@@ -1,60 +1,45 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import {
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  Network,
-  Settings,
-  Volume1,
-  Volume2,
-  VolumeX,
-  Wifi,
-  WifiOff,
-} from "lucide-react";
+import { List } from "@phosphor-icons/react";
 import { api } from "./api";
+import { applyThemeCssVars } from "./theme";
 import { ClockButton } from "./components/ClockButton";
 import { DockItem } from "./components/DockItem";
+import { InvertedCorner } from "./components/InvertedCorner";
 import {
   AppContextMenu,
   type ContextMenuState,
 } from "./components/AppContextMenu";
 import { WindowListPanel } from "./components/panels/WindowListPanel";
-import { VolumePanel } from "./components/panels/VolumePanel";
-import { NetworkPanel } from "./components/panels/NetworkPanel";
 import { CalendarPanel } from "./components/panels/CalendarPanel";
-import { TrayPanel } from "./components/panels/TrayPanel";
-import { SettingsPanel } from "./components/panels/SettingsPanel";
-import type {
-  ActivePanel,
-  AudioState,
-  BordaConfig,
-  DockAppGroup,
-  Edge,
-  NetworkState,
-  RectF,
-  TrayItem,
-  WindowSnapshot,
+import { ControlCenterPanel } from "./components/panels/ControlCenterPanel";
+import {
+  DEFAULT_CONFIG,
+  type ActivePanel,
+  type AudioState,
+  type BordaConfig,
+  type DockAppGroup,
+  type Edge,
+  type MediaState,
+  type NetworkState,
+  type NotificationsState,
+  type RectF,
+  type SystemOverview,
+  type TrayItem,
+  type WindowSnapshot,
 } from "./types";
 
-const DEFAULT_CONFIG: BordaConfig = {
-  edge: "bottom",
-  mode: "pill",
-  intellihide: true,
-  hideInFullscreen: true,
-  hideNativeTaskbar: true,
-  magnification: 0.35,
-  pillScale: "compact",
-  autostart: true,
-  pinnedApps: [],
+const EASE_BORDA = [0.02, 0.72, 0.15, 0.99] as const;
+const EASE_CLOSE = [0.43, 0.1, 0.43, 0.98] as const;
+
+const TRANSITION_OPEN = {
+  duration: 0.36,
+  ease: EASE_BORDA,
 };
 
-const SPRING_ELASTIC = {
-  type: "spring" as const,
-  stiffness: 460,
-  damping: 35,
-  mass: 0.72,
+const TRANSITION_CLOSE = {
+  duration: 0.34,
+  ease: EASE_CLOSE,
 };
 
 function getHiddenOffset(edge: Edge) {
@@ -70,6 +55,12 @@ function getHiddenOffset(edge: Edge) {
   }
 }
 
+interface HoverWindowState {
+  appId: string;
+  anchorCenterX: number;
+  anchorCenterY: number;
+}
+
 export default function App() {
   const [config, setConfig] = useState<BordaConfig>(DEFAULT_CONFIG);
   const [snapshot, setSnapshot] = useState<WindowSnapshot>({
@@ -82,34 +73,73 @@ export default function App() {
   const [visible, setVisible] = useState(true);
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
+  const [hoverWindow, setHoverWindow] = useState<HoverWindowState | null>(null);
 
   const [audio, setAudio] = useState<AudioState | null>(null);
+  const [media, setMedia] = useState<MediaState | null>(null);
+  const [notifications, setNotifications] = useState<NotificationsState | null>(
+    null,
+  );
   const [network, setNetwork] = useState<NetworkState | null>(null);
+  const [system, setSystem] = useState<SystemOverview | null>(null);
   const [trayItems, setTrayItems] = useState<TrayItem[]>([]);
   const [calendarNow, setCalendarNow] = useState(() => new Date());
 
   const [mouseLocalAxis, setMouseLocalAxis] = useState<number | null>(null);
   const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
+  const [barExtent, setBarExtent] = useState<number>(0);
+  const [panelExtent, setPanelExtent] = useState<number>(344);
+  const [panelExiting, setPanelExiting] = useState<boolean>(false);
 
-  // Refs for race-free rect reporting, slider throttling, and debounced config writes
-  const islandRef = useRef<HTMLDivElement | null>(null);
-  const dockedPopoverRef = useRef<HTMLDivElement | null>(null);
+  // Inertial mouse axis smoothing for silky wave magnification
+  const targetMouseAxisRef = useRef<number | null>(null);
+  const smoothMouseAxisRef = useRef<number | null>(null);
+  const mouseRafRef = useRef<number | null>(null);
+
+  // Refs for race-free rect reporting, focus history, hover bridge, and slider throttling
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const panelPopoverRef = useRef<HTMLDivElement | null>(null);
+  const hoverPopoverRef = useRef<HTMLDivElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const appsRowRef = useRef<HTMLDivElement | null>(null);
 
   const activePanelRef = useRef<ActivePanel>(null);
   const contextMenuStateRef = useRef<ContextMenuState>(null);
+  const hoverWindowRef = useRef<HoverWindowState | null>(null);
   const visibleRef = useRef<boolean>(true);
+  const dockAppsRef = useRef<DockAppGroup[]>([]);
+  const handleDockAppClickRef = useRef<(app: DockAppGroup) => void>(() => {});
   const isDraggingAudioRef = useRef<boolean>(false);
-  const configSaveTimerRef = useRef<number | null>(null);
+  const isDraggingBrightnessRef = useRef<boolean>(false);
   const volumeThrottleRef = useRef<number>(0);
+  const brightnessThrottleRef = useRef<number>(0);
+  const lastFocusedHwndByApp = useRef<Map<string, number>>(new Map());
+  const hoverOpenTimerRef = useRef<number | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
 
   activePanelRef.current = activePanel;
   contextMenuStateRef.current = contextMenu;
+  hoverWindowRef.current = hoverWindow;
   visibleRef.current = visible;
 
   const isVertical = config.edge === "left" || config.edge === "right";
   const isDocked = config.mode === "docked";
+
+  // Apply live Noctalia theme CSS variables whenever config updates
+  useEffect(() => {
+    applyThemeCssVars(config);
+  }, [config]);
+
+  // Track last focused window per app so clicking a grouped app restores your exact window
+  useEffect(() => {
+    if (!snapshot.foregroundHwnd) return;
+    const fgWin = snapshot.windows.find(
+      (w) => w.hwnd === snapshot.foregroundHwnd,
+    );
+    if (fgWin) {
+      lastFocusedHwndByApp.current.set(fgWin.appId.toLowerCase(), fgWin.hwnd);
+    }
+  }, [snapshot.foregroundHwnd, snapshot.windows]);
 
   // ── Initial load & StrictMode-safe Tauri event subscriptions ───────────────
   useEffect(() => {
@@ -126,24 +156,7 @@ export default function App() {
     };
 
     (async () => {
-      try {
-        const [cfg, winSnap, aud, net, tray] = await Promise.all([
-          api.getConfig(),
-          api.getWindowsSnapshot(),
-          api.getAudioState().catch(() => null),
-          api.getNetworkState().catch(() => null),
-          api.getSystrayItems().catch(() => []),
-        ]);
-        if (!mounted) return;
-        setConfig(cfg);
-        setSnapshot(winSnap);
-        if (aud) setAudio(aud);
-        if (net) setNetwork(net);
-        setTrayItems(tray);
-      } catch (err) {
-        console.error("Erro ao inicializar Borda:", err);
-      }
-
+      // 1. Register ALL Tauri event listeners FIRST so nothing can ever block events/hotkeys/windows!
       await Promise.all([
         register(api.onWindows((snap) => mounted && setSnapshot(snap))),
         register(
@@ -153,16 +166,14 @@ export default function App() {
             if (!vis.visible) {
               setActivePanel(null);
               setContextMenu(null);
+              setHoverWindow(null);
             }
           }),
         ),
         register(
           api.onConfig((cfg) => {
             if (!mounted) return;
-            // Don't clobber local slider drag while a debounced config write is pending
-            if (configSaveTimerRef.current === null) {
-              setConfig(cfg);
-            }
+            setConfig(cfg);
           }),
         ),
         register(
@@ -170,21 +181,98 @@ export default function App() {
             if (!mounted) return;
             setActivePanel(null);
             setContextMenu(null);
+            setHoverWindow(null);
+          }),
+        ),
+        register(
+          api.onTray((items) => {
+            if (!mounted) return;
+            setTrayItems(items);
+          }),
+        ),
+        register(
+          api.onHotkey((payload) => {
+            if (!mounted) return;
+            if (payload.action === "toggle-control-center") {
+              setVisible(true);
+              setHoverWindow(null);
+              setContextMenu(null);
+              setActivePanel((cur) =>
+                cur?.type === "control-center"
+                  ? null
+                  : { type: "control-center" },
+              );
+            } else if (payload.action === "toggle-notifications") {
+              setVisible(true);
+              setHoverWindow(null);
+              setContextMenu(null);
+              setActivePanel((cur) =>
+                cur?.type === "calendar" ? null : { type: "calendar" },
+              );
+            } else if (
+              payload.action === "activate-index" &&
+              typeof payload.index === "number"
+            ) {
+              const target = dockAppsRef.current[payload.index];
+              if (target) {
+                handleDockAppClickRef.current(target);
+              }
+            }
           }),
         ),
       ]);
+
+      // 2. Load each state independently (zero Promise.all blocking!)
+      api
+        .getConfig()
+        .then((cfg) => mounted && setConfig(cfg))
+        .catch(() => {});
+      api
+        .getWindowsSnapshot()
+        .then((winSnap) => mounted && setSnapshot(winSnap))
+        .catch(() => {});
+      api
+        .getAudioState()
+        .then((aud) => mounted && setAudio(aud))
+        .catch(() => {});
+      api
+        .getMediaState()
+        .then((med) => mounted && setMedia(med))
+        .catch(() => {});
+      api
+        .getNotifications()
+        .then((notif) => mounted && setNotifications(notif))
+        .catch(() => {});
+      api
+        .getNetworkState()
+        .then((net) => mounted && setNetwork(net))
+        .catch(() => {});
+      api
+        .getSystemOverview()
+        .then((sys) => mounted && setSystem(sys))
+        .catch(() => {});
+      api
+        .getSystrayItems()
+        .then((tray) => mounted && setTrayItems(tray))
+        .catch(() => {});
     })();
 
     return () => {
       mounted = false;
       unlisteners.forEach((u) => u());
-      if (configSaveTimerRef.current !== null) {
-        window.clearTimeout(configSaveTimerRef.current);
+      if (hoverOpenTimerRef.current !== null) {
+        window.clearTimeout(hoverOpenTimerRef.current);
+      }
+      if (hoverCloseTimerRef.current !== null) {
+        window.clearTimeout(hoverCloseTimerRef.current);
+      }
+      if (mouseRafRef.current !== null) {
+        cancelAnimationFrame(mouseRafRef.current);
       }
     };
   }, []);
 
-  // Keep unpinned app insertion order in React state (StrictMode-pure, NEVER reorders on click)
+  // Stable unpinned insertion order (never reorders on focus)
   useEffect(() => {
     const pinnedSet = new Set(config.pinnedApps.map((p) => p.id.toLowerCase()));
     const openUnpinned = new Set<string>();
@@ -213,7 +301,7 @@ export default function App() {
     });
   }, [config.pinnedApps, snapshot.windows]);
 
-  // Only tick calendar clock when the calendar panel is open
+  // Calendar live clock tick only while calendar panel is open
   useEffect(() => {
     if (activePanel?.type !== "calendar") return;
     setCalendarNow(new Date());
@@ -221,7 +309,7 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [activePanel?.type]);
 
-  // ── Non-overlapping system polling (never double-polls or clobbers slider drag) ─
+  // ── Non-overlapping system polling ─────────────────────────────────────────
   useEffect(() => {
     const refreshAudio = () => {
       if (isDraggingAudioRef.current) return;
@@ -232,10 +320,32 @@ export default function App() {
         })
         .catch(() => {});
     };
+    const refreshMedia = () =>
+      api
+        .getMediaState()
+        .then(setMedia)
+        .catch(() => {});
+    const refreshNotifications = () =>
+      api
+        .getNotifications()
+        .then(setNotifications)
+        .catch(() => {});
     const refreshNetwork = () =>
       api
         .getNetworkState()
         .then(setNetwork)
+        .catch(() => {});
+    const refreshSystem = () =>
+      api
+        .getSystemOverview()
+        .then((ov) => {
+          setSystem((prev) => {
+            if (isDraggingBrightnessRef.current && prev) {
+              return { ...ov, brightness: prev.brightness };
+            }
+            return ov;
+          });
+        })
         .catch(() => {});
     const refreshTray = () =>
       api
@@ -243,26 +353,43 @@ export default function App() {
         .then(setTrayItems)
         .catch(() => {});
 
-    if (activePanel?.type === "volume") refreshAudio();
-    if (activePanel?.type === "network") refreshNetwork();
-    if (activePanel?.type === "tray") refreshTray();
+    const ccOpen = activePanel?.type === "control-center";
+    const calOpen = activePanel?.type === "calendar";
+    if (ccOpen) {
+      refreshAudio();
+      refreshMedia();
+      refreshNetwork();
+      refreshSystem();
+      refreshTray();
+    }
+    if (calOpen) {
+      refreshNotifications();
+    }
 
-    const activePanelType = activePanel?.type;
     const fastId =
-      activePanelType === "volume" ||
-      activePanelType === "network" ||
-      activePanelType === "tray"
+      ccOpen || calOpen
         ? window.setInterval(() => {
-            if (activePanelType === "volume") refreshAudio();
-            if (activePanelType === "network") refreshNetwork();
-            if (activePanelType === "tray") refreshTray();
-          }, 1200)
+            if (ccOpen) {
+              refreshAudio();
+              refreshMedia();
+              refreshNetwork();
+              refreshSystem();
+            }
+            if (calOpen) {
+              refreshNotifications();
+            }
+          }, 1500)
         : null;
 
     const slowId = window.setInterval(() => {
-      if (activePanelType !== "volume") refreshAudio();
-      if (activePanelType !== "network") refreshNetwork();
-    }, 5000);
+      if (!ccOpen) {
+        refreshAudio();
+        refreshNetwork();
+      }
+      if (!calOpen) {
+        refreshNotifications();
+      }
+    }, 6000);
 
     return () => {
       if (fastId !== null) window.clearInterval(fastId);
@@ -282,18 +409,22 @@ export default function App() {
       }
     };
 
-    pushEl(islandRef.current);
-    // Only include popover/context-menu rects when their state is actually OPEN
-    // (prevents stale exiting AnimatePresence rects from leaving dead zones!)
+    pushEl(barRef.current);
     if (activePanelRef.current !== null) {
-      pushEl(dockedPopoverRef.current);
+      pushEl(panelPopoverRef.current);
+    }
+    if (hoverWindowRef.current !== null) {
+      pushEl(hoverPopoverRef.current);
     }
     if (contextMenuStateRef.current !== null) {
       pushEl(contextMenuRef.current);
     }
 
     const hasOpen =
-      activePanelRef.current !== null || contextMenuStateRef.current !== null;
+      activePanelRef.current !== null ||
+      contextMenuStateRef.current !== null ||
+      hoverWindowRef.current !== null;
+
     if (rects.length > 0) {
       api.reportInteractiveRects(rects, hasOpen).catch(() => {});
     }
@@ -301,22 +432,50 @@ export default function App() {
 
   useEffect(() => {
     if (!visible) return;
-    const ro = new ResizeObserver(() => syncRects());
-    if (islandRef.current) ro.observe(islandRef.current);
-    if (activePanel && dockedPopoverRef.current) {
-      ro.observe(dockedPopoverRef.current);
+    const measureExtents = () => {
+      if (barRef.current) {
+        const nextBar = isVertical
+          ? barRef.current.offsetHeight
+          : barRef.current.offsetWidth;
+        if (nextBar > 0) {
+          setBarExtent((prev) => (Math.abs(prev - nextBar) > 1 ? nextBar : prev));
+        }
+      }
+      if (panelPopoverRef.current) {
+        const nextPanel = isVertical
+          ? panelPopoverRef.current.offsetHeight
+          : panelPopoverRef.current.offsetWidth;
+        if (nextPanel > 0) {
+          setPanelExtent((prev) =>
+            Math.abs(prev - nextPanel) > 1 ? nextPanel : prev,
+          );
+        }
+      }
+    };
+
+    const ro = new ResizeObserver(() => {
+      measureExtents();
+      syncRects();
+    });
+    if (barRef.current) ro.observe(barRef.current);
+    if (activePanel && panelPopoverRef.current) {
+      ro.observe(panelPopoverRef.current);
+    }
+    if (hoverWindow && hoverPopoverRef.current) {
+      ro.observe(hoverPopoverRef.current);
     }
     if (contextMenu && contextMenuRef.current) {
       ro.observe(contextMenuRef.current);
     }
 
+    measureExtents();
     syncRects();
-    // Time-based RAF pump (~520ms) so high-refresh monitors (144Hz/240Hz) never stop mid-spring
     const start = performance.now();
     let rafId = 0;
     const pump = () => {
+      measureExtents();
       syncRects();
-      if (performance.now() - start < 520) {
+      if (performance.now() - start < 820) {
         rafId = requestAnimationFrame(pump);
       }
     };
@@ -329,11 +488,14 @@ export default function App() {
   }, [
     syncRects,
     visible,
+    isVertical,
     config.edge,
     config.mode,
     config.pillScale,
+    config.floatingMargin,
     config.pinnedApps.length,
     activePanel,
+    hoverWindow,
     contextMenu,
     snapshot.windows.length,
   ]);
@@ -356,6 +518,7 @@ export default function App() {
         isPinned: true,
         windows: [],
         isActive: false,
+        isFlashing: false,
         isOpen: false,
       });
     }
@@ -367,6 +530,7 @@ export default function App() {
         existing.windows.push(win);
         existing.isOpen = true;
         if (win.isActive) existing.isActive = true;
+        if (win.isFlashing) existing.isFlashing = true;
         if (!existing.iconDataUrl && win.iconDataUrl) {
           existing.iconDataUrl = win.iconDataUrl;
         }
@@ -380,6 +544,7 @@ export default function App() {
           isPinned: false,
           windows: [win],
           isActive: win.isActive,
+          isFlashing: Boolean(win.isFlashing),
           isOpen: true,
         });
       }
@@ -403,7 +568,6 @@ export default function App() {
         }
       }
     }
-    // Include any brand-new unpinned app on the very first render before effect commits
     for (const [id, g] of map.entries()) {
       if (!emitted.has(id)) {
         ordered.push(g);
@@ -413,71 +577,153 @@ export default function App() {
     return ordered;
   }, [config.pinnedApps, snapshot.windows, unpinnedOrder]);
 
-  const activeWindowsApp = useMemo(() => {
-    if (activePanel?.type !== "windows") return null;
-    return dockApps.find((a) => a.id === activePanel.appId) ?? null;
-  }, [activePanel, dockApps]);
+  const hoveredWindowsApp = useMemo(() => {
+    if (!hoverWindow) return null;
+    const found = dockApps.find((a) => a.id === hoverWindow.appId) ?? null;
+    return found && found.windows.length > 1 ? found : null;
+  }, [hoverWindow, dockApps]);
 
   useEffect(() => {
-    if (
-      activePanel?.type === "windows" &&
-      (!activeWindowsApp || activeWindowsApp.windows.length === 0)
-    ) {
-      setActivePanel(null);
+    if (hoverWindow && !hoveredWindowsApp) {
+      setHoverWindow(null);
     }
-  }, [activePanel, activeWindowsApp]);
+  }, [hoverWindow, hoveredWindowsApp]);
 
-  // ── Actions ────────────────────────────────────────────────────────────────
-  const togglePanel = useCallback((next: ActivePanel) => {
-    setContextMenu(null);
-    setActivePanel((cur) => {
-      if (!next || !cur) return next;
-      if (cur.type !== next.type) return next;
-      if (cur.type === "windows" && next.type === "windows") {
-        return cur.appId === next.appId ? null : next;
-      }
-      return null;
-    });
+  // ── Hover preview timers (only opens window list on mouse hover!) ──────────
+  const clearHoverTimers = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
   }, []);
 
-  const handleDockAppClick = useCallback(
-    (app: DockAppGroup) => {
-      setContextMenu(null);
-      if (app.windows.length === 0) {
-        api.launchApp(app.exePath, app.args).catch(() => {});
-        setActivePanel(null);
-      } else if (app.windows.length === 1) {
-        api.focusOrToggleWindow(app.windows[0].hwnd, true).catch(() => {});
-        setActivePanel(null);
-      } else {
-        togglePanel({ type: "windows", appId: app.id });
+  const scheduleHoverClose = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+    }
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = null;
+      setHoverWindow(null);
+    }, 240);
+  }, []);
+
+  const handleDockItemHoverEnter = useCallback(
+    (app: DockAppGroup, el: HTMLButtonElement) => {
+      if (
+        activePanelRef.current !== null ||
+        contextMenuStateRef.current !== null
+      ) {
+        return;
       }
+      if (app.windows.length <= 1) {
+        // Moving onto a single-window or closed app closes any open hover preview cleanly
+        if (hoverWindowRef.current !== null) {
+          scheduleHoverClose();
+        }
+        return;
+      }
+
+      clearHoverTimers();
+      const rect = el.getBoundingClientRect();
+      const delay = hoverWindowRef.current
+        ? 60
+        : Math.max(80, config.hoverPreviewDelayMs || 220);
+
+      hoverOpenTimerRef.current = window.setTimeout(() => {
+        hoverOpenTimerRef.current = null;
+        if (
+          activePanelRef.current === null &&
+          contextMenuStateRef.current === null
+        ) {
+          setHoverWindow({
+            appId: app.id,
+            anchorCenterX: rect.left + rect.width / 2,
+            anchorCenterY: rect.top + rect.height / 2,
+          });
+        }
+      }, delay);
     },
-    [togglePanel],
+    [clearHoverTimers, scheduleHoverClose, config.hoverPreviewDelayMs],
   );
 
-  const handleUpdateConfig = useCallback((patch: Partial<BordaConfig>) => {
-    const isMagnificationOnly =
-      Object.keys(patch).length === 1 && "magnification" in patch;
+  const handleDockItemHoverLeave = useCallback(() => {
+    scheduleHoverClose();
+  }, [scheduleHoverClose]);
 
+  // ── Actions ────────────────────────────────────────────────────────────────
+  const togglePanel = useCallback(
+    (next: ActivePanel) => {
+      clearHoverTimers();
+      setHoverWindow(null);
+      setContextMenu(null);
+      setActivePanel((cur) => {
+        if (!next || !cur) return next;
+        return cur.type === next.type ? null : next;
+      });
+    },
+    [clearHoverTimers],
+  );
+
+  // Clicking ANY running app ALWAYS brings it directly to foreground (even if grouped!)
+  const handleDockAppClick = useCallback(
+    (app: DockAppGroup) => {
+      clearHoverTimers();
+      setHoverWindow(null);
+      setContextMenu(null);
+      setActivePanel(null);
+
+      if (app.windows.length === 0) {
+        api.launchApp(app.exePath, app.args).catch(() => {});
+        return;
+      }
+
+      if (app.windows.length === 1) {
+        const w = app.windows[0];
+        if (w.isActive && !w.isMinimized) {
+          api.focusOrToggleWindow(w.hwnd, true).catch(() => {});
+        } else {
+          api.focusWindow(w.hwnd).catch(() => {});
+        }
+        return;
+      }
+
+      // 2+ grouped windows: bring to foreground immediately (restore last focused or cycle if already active)
+      const activeIdx = app.windows.findIndex(
+        (w) => w.isActive && !w.isMinimized,
+      );
+      if (activeIdx !== -1) {
+        const nextWin = app.windows[(activeIdx + 1) % app.windows.length];
+        api.focusWindow(nextWin.hwnd).catch(() => {});
+      } else {
+        const lastHwnd = lastFocusedHwndByApp.current.get(app.id);
+        const preferred =
+          (lastHwnd && app.windows.find((w) => w.hwnd === lastHwnd)) ||
+          app.windows.find((w) => !w.isMinimized) ||
+          app.windows[0];
+        api.focusWindow(preferred.hwnd).catch(() => {});
+      }
+    },
+    [clearHoverTimers],
+  );
+
+  dockAppsRef.current = dockApps;
+  handleDockAppClickRef.current = handleDockAppClick;
+
+  const handleUpdateConfig = useCallback((patch: Partial<BordaConfig>) => {
     setConfig((prev) => {
       const next = { ...prev, ...patch };
-      if (configSaveTimerRef.current !== null) {
-        window.clearTimeout(configSaveTimerRef.current);
-        configSaveTimerRef.current = null;
-      }
-      if (isMagnificationOnly) {
-        // Debounce magnification slider persistence so dragging never spams disk writes
-        configSaveTimerRef.current = window.setTimeout(() => {
-          configSaveTimerRef.current = null;
-          api.updateConfig(next).catch(() => {});
-        }, 160);
-      } else {
-        api
-          .updateConfig(next)
-          .then((saved) => setConfig(saved))
-          .catch((err) => console.error("Erro ao atualizar config:", err));
-      }
+      api
+        .updateConfig(next)
+        .then((saved) => setConfig(saved))
+        .catch((err) => console.error("Erro ao atualizar config:", err));
       return next;
     });
   }, []);
@@ -511,330 +757,229 @@ export default function App() {
     }
   }, []);
 
-  const handleVolumeWheel = (e: React.WheelEvent) => {
-    if (!audio || audio.devices.length === 0) return;
-    e.preventDefault();
-    const delta = e.deltaY < 0 ? 0.04 : -0.04;
-    const next = Math.max(0, Math.min(1, audio.masterVolume + delta));
-    throttledMasterVolume(next);
-  };
+  const throttledBrightness = useCallback((level: number) => {
+    setSystem((prev) =>
+      prev
+        ? { ...prev, brightness: { ...prev.brightness, level } }
+        : prev,
+    );
+    const now = performance.now();
+    if (now - brightnessThrottleRef.current >= 35) {
+      brightnessThrottleRef.current = now;
+      api.setBrightness(level).catch(() => {});
+    } else {
+      window.setTimeout(() => api.setBrightness(level).catch(() => {}), 45);
+    }
+  }, []);
 
   const handleAppsMouseMove = (e: React.MouseEvent) => {
     if (!appsRowRef.current) return;
     const rect = appsRowRef.current.getBoundingClientRect();
-    setMouseLocalAxis(isVertical ? e.clientY - rect.top : e.clientX - rect.left);
-  };
+    const rawAxis = isVertical ? e.clientY - rect.top : e.clientX - rect.left;
+    targetMouseAxisRef.current = rawAxis;
 
-  // ── Icons ──────────────────────────────────────────────────────────────────
-  const volPct = audio ? Math.round(audio.masterVolume * 100) : 50;
-  const VolumeIcon =
-    !audio || audio.devices.length === 0 || audio.masterMuted || volPct === 0
-      ? VolumeX
-      : volPct < 50
-        ? Volume1
-        : Volume2;
+    // First entry snaps smoothly to pointer; subsequent motion glides with inertial follow-through
+    if (smoothMouseAxisRef.current === null) {
+      smoothMouseAxisRef.current = rawAxis;
+      setMouseLocalAxis(rawAxis);
+      return;
+    }
 
-  const NetIcon =
-    !network || !network.connected
-      ? WifiOff
-      : network.connectionType === "wifi"
-        ? Wifi
-        : Network;
-
-  const TrayChevron =
-    activePanel?.type === "tray"
-      ? config.edge === "top"
-        ? ChevronUp
-        : config.edge === "left"
-          ? ChevronLeft
-          : config.edge === "right"
-            ? ChevronRight
-            : ChevronDown
-      : config.edge === "top"
-        ? ChevronDown
-        : config.edge === "left"
-          ? ChevronRight
-          : config.edge === "right"
-            ? ChevronLeft
-            : ChevronUp;
-
-  const hasAnyPanelOpen = activePanel !== null || contextMenu !== null;
-  const needsAppsOverflow = dockApps.length > 14;
-
-  // ── Expanded panel renderer ────────────────────────────────────────────────
-  const renderPanelContent = () => {
-    if (!activePanel) return null;
-    switch (activePanel.type) {
-      case "windows":
-        if (!activeWindowsApp) return null;
-        return (
-          <WindowListPanel
-            app={activeWindowsApp}
-            onSelectWindow={(hwnd) => {
-              api.focusWindow(hwnd).catch(() => {});
-              setActivePanel(null);
-            }}
-            onCloseWindow={(hwnd) => {
-              api.closeWindow(hwnd).catch(() => {});
-            }}
-            onLaunchNew={() => {
-              api
-                .launchApp(activeWindowsApp.exePath, activeWindowsApp.args)
-                .catch(() => {});
-              setActivePanel(null);
-            }}
-          />
-        );
-      case "volume":
-        return (
-          <VolumePanel
-            audio={audio}
-            onMasterVolume={throttledMasterVolume}
-            onMasterMute={(muted) => {
-              setAudio((prev) =>
-                prev ? { ...prev, masterMuted: muted } : prev,
-              );
-              api.setMasterMute(muted).catch(() => {});
-            }}
-            onAppVolume={(pid, vol) => {
-              setAudio((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      sessions: prev.sessions.map((s) =>
-                        s.pid === pid ? { ...s, volume: vol, muted: false } : s,
-                      ),
-                    }
-                  : prev,
-              );
-              api.setAppVolume(pid, vol).catch(() => {});
-            }}
-            onAppMute={(pid, muted) => {
-              setAudio((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      sessions: prev.sessions.map((s) =>
-                        s.pid === pid ? { ...s, muted } : s,
-                      ),
-                    }
-                  : prev,
-              );
-              api.setAppMute(pid, muted).catch(() => {});
-            }}
-            onSelectDevice={(id) => {
-              api
-                .setDefaultAudioDevice(id)
-                .then(() => api.getAudioState().then(setAudio))
-                .catch(() => {});
-            }}
-            onDraggingChange={(dragging) => {
-              isDraggingAudioRef.current = dragging;
-            }}
-          />
-        );
-      case "network":
-        return (
-          <NetworkPanel
-            network={network}
-            onOpenSettings={() => {
-              api.openNetworkSettings().catch(() => {});
-              setActivePanel(null);
-            }}
-          />
-        );
-      case "calendar":
-        return <CalendarPanel now={calendarNow} />;
-      case "tray":
-        return (
-          <TrayPanel
-            items={trayItems}
-            onActivate={(item) => {
-              api.activateSystrayItem(item.pid, item.exePath).catch(() => {});
-              setActivePanel(null);
-            }}
-            onClose={(item) => {
-              api
-                .closeSystrayItem(item.pid, item.exePath)
-                .then(() =>
-                  setTimeout(
-                    () =>
-                      api.getSystrayItems().then(setTrayItems).catch(() => {}),
-                    350,
-                  ),
-                )
-                .catch(() => {});
-            }}
-            onRefresh={() => {
-              api.getSystrayItems().then(setTrayItems).catch(() => {});
-            }}
-            onOpenNativeOverflow={() => {
-              api.openNativeTrayOverflow().catch(() => {});
-              setActivePanel(null);
-            }}
-          />
-        );
-      case "settings":
-        return (
-          <SettingsPanel
-            config={config}
-            onUpdate={handleUpdateConfig}
-            onQuit={() => api.quitBorda().catch(() => {})}
-          />
-        );
+    if (mouseRafRef.current === null) {
+      const step = () => {
+        const target = targetMouseAxisRef.current;
+        const current = smoothMouseAxisRef.current;
+        if (target === null || current === null) {
+          mouseRafRef.current = null;
+          return;
+        }
+        const delta = target - current;
+        if (Math.abs(delta) < 0.35) {
+          smoothMouseAxisRef.current = target;
+          setMouseLocalAxis(target);
+          mouseRafRef.current = null;
+          return;
+        }
+        const next = current + delta * 0.24;
+        smoothMouseAxisRef.current = next;
+        setMouseLocalAxis(next);
+        mouseRafRef.current = requestAnimationFrame(step);
+      };
+      mouseRafRef.current = requestAnimationFrame(step);
     }
   };
 
-  // ── Main strip ─────────────────────────────────────────────────────────────
+  const handleAppsMouseLeave = () => {
+    targetMouseAxisRef.current = null;
+    smoothMouseAxisRef.current = null;
+    if (mouseRafRef.current !== null) {
+      cancelAnimationFrame(mouseRafRef.current);
+      mouseRafRef.current = null;
+    }
+    setMouseLocalAxis(null);
+  };
+
+  // ── Extremity Components (Date/Clock on one end, Control Center drawer on the other) ─
+  const clockTrigger = (
+    <ClockButton
+      isVertical={isVertical}
+      isActive={activePanel?.type === "calendar"}
+      showDate={config.showClockDate}
+      clock24h={config.clock24h}
+      showSeconds={config.showClockSeconds}
+      onClick={() => togglePanel({ type: "calendar" })}
+    />
+  );
+
+  const controlCenterTrigger = (
+    <motion.button
+      whileTap={{ scale: 0.92 }}
+      type="button"
+      aria-label="Abrir Central de Controle"
+      onClick={() => togglePanel({ type: "control-center" })}
+      className={`relative flex items-center justify-center rounded-xl transition-colors cursor-pointer shrink-0 ${
+        isVertical ? "w-9 h-9" : "w-9 h-8"
+      } ${
+        activePanel?.type === "control-center"
+          ? "text-white"
+          : "text-zinc-400 hover:text-white"
+      }`}
+    >
+      <List size={18} weight="bold" />
+      {(audio?.masterMuted || (network && !network.connected)) && (
+        <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-red-400" />
+      )}
+    </motion.button>
+  );
+
+  const startExtremity = config.swapBarEnds
+    ? controlCenterTrigger
+    : clockTrigger;
+  const endExtremity = config.swapBarEnds ? clockTrigger : controlCenterTrigger;
+
+  const suppressTooltip =
+    activePanel !== null || contextMenu !== null || hoverWindow !== null;
+
+  // ── Main Bar Strip (responsive across all 4 edges, zero distortion!) ───────
   const mainStrip = (
     <div
       onContextMenu={(e) => {
         e.preventDefault();
+        clearHoverTimers();
+        setHoverWindow(null);
         setActivePanel(null);
         setContextMenu({ kind: "bar", x: e.clientX, y: e.clientY });
       }}
       className={`flex items-center ${isVertical ? "flex-col" : "flex-row"} ${
         isDocked
           ? isVertical
-            ? "h-full w-full justify-between py-2 px-1"
-            : "w-full h-full justify-between px-2.5"
+            ? "h-full w-full justify-between py-2.5 px-1.5 gap-2"
+            : "w-full h-full justify-between px-3 gap-2"
           : isVertical
-            ? "py-2 px-1.5 gap-1"
-            : "px-2 py-1.5 gap-1"
+            ? "py-2 px-1.5 gap-2"
+            : "px-2 py-1.5 gap-2"
       }`}
     >
-      {/* Apps row — overflow visible by default (zero clipping & zero scrollbars); hidden-scrollbar fallback only at 15+ apps */}
+      {/* Start extremity */}
+      <div className="shrink-0 flex items-center justify-center">
+        {startExtremity}
+      </div>
+
+      {/* Apps group — smooth 750ms AnimatePresence growth (0 flex-gap so close has zero step) */}
       <div
         ref={appsRowRef}
         onMouseMove={handleAppsMouseMove}
-        onMouseLeave={() => setMouseLocalAxis(null)}
+        onMouseLeave={handleAppsMouseLeave}
         className={`relative flex items-center ${
-          isVertical ? "flex-col gap-1" : "flex-row gap-1"
-        } ${
-          needsAppsOverflow
-            ? isVertical
-              ? "max-h-[calc(100vh-220px)] overflow-y-auto borda-no-scrollbar"
-              : "max-w-[calc(100vw-240px)] overflow-x-auto borda-no-scrollbar"
-            : ""
+          isVertical
+            ? "flex-col max-h-[calc(100vh-160px)] overflow-y-auto borda-no-scrollbar"
+            : "flex-row max-w-[calc(100vw-240px)] overflow-x-auto borda-no-scrollbar"
         }`}
       >
-        {dockApps.map((app) => (
-          <DockItem
-            key={app.id}
-            app={app}
-            edge={config.edge}
-            scaleMode={config.pillScale}
-            magnification={config.magnification}
-            mouseLocalAxis={mouseLocalAxis}
-            isSelectedForPanel={
-              activePanel?.type === "windows" && activePanel.appId === app.id
-            }
-            hasAnyPanelOpen={hasAnyPanelOpen}
-            onClick={() => handleDockAppClick(app)}
-            onMiddleClick={() =>
-              api.launchApp(app.exePath, app.args).catch(() => {})
-            }
-            onContextMenu={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setActivePanel(null);
-              setContextMenu({ kind: "app", x: e.clientX, y: e.clientY, app });
-            }}
-            onDragStartApp={(id) => setDraggingPinId(id)}
-            onDragEndApp={() => setDraggingPinId(null)}
-            onDropOnApp={handleDropPinned}
-          />
-        ))}
+        <AnimatePresence initial={false}>
+          {dockApps.map((app) => (
+            <DockItem
+              key={app.id}
+              app={app}
+              edge={config.edge}
+              scaleMode={config.pillScale}
+              indicatorStyle={config.indicatorStyle}
+              magnification={config.magnification}
+              mouseLocalAxis={mouseLocalAxis}
+              isPreviewOpen={hoverWindow?.appId === app.id}
+              suppressTooltip={suppressTooltip}
+              onClick={() => handleDockAppClick(app)}
+              onMiddleClick={() =>
+                api.launchApp(app.exePath, app.args).catch(() => {})
+              }
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                clearHoverTimers();
+                setHoverWindow(null);
+                setActivePanel(null);
+                setContextMenu({ kind: "app", x: e.clientX, y: e.clientY, app });
+              }}
+              onHoverEnter={handleDockItemHoverEnter}
+              onHoverLeave={handleDockItemHoverLeave}
+              onDragStartApp={(id) => setDraggingPinId(id)}
+              onDragEndApp={() => setDraggingPinId(null)}
+              onDropOnApp={handleDropPinned}
+            />
+          ))}
+        </AnimatePresence>
       </div>
 
-      {!isDocked && (
-        <div
-          className={`shrink-0 bg-white/[0.12] ${
-            isVertical ? "w-5 h-px my-0.5" : "h-5 w-px mx-1"
-          }`}
-        />
-      )}
-
-      {/* System modules */}
-      <div
-        className={`flex items-center shrink-0 ${
-          isVertical ? "flex-col gap-1" : "flex-row gap-0.5"
-        }`}
-      >
-        <motion.button
-          whileTap={{ scale: 0.9 }}
-          type="button"
-          aria-label="Ícones ocultos"
-          onClick={() => togglePanel({ type: "tray" })}
-          className={`relative flex items-center justify-center w-7 h-7 rounded-lg transition-colors cursor-pointer ${
-            activePanel?.type === "tray"
-              ? "bg-white/[0.15] text-white"
-              : "text-zinc-400 hover:text-white hover:bg-white/[0.08]"
-          }`}
-        >
-          <TrayChevron className="w-3.5 h-3.5" />
-          {trayItems.length > 0 && (
-            <span className="absolute top-1 right-1 w-1 h-1 rounded-full bg-zinc-400" />
-          )}
-        </motion.button>
-
-        <motion.button
-          whileTap={{ scale: 0.9 }}
-          type="button"
-          aria-label="Rede"
-          onClick={() => togglePanel({ type: "network" })}
-          className={`flex items-center justify-center w-7 h-7 rounded-lg transition-colors cursor-pointer ${
-            activePanel?.type === "network"
-              ? "bg-white/[0.15] text-white"
-              : network?.connected
-                ? "text-zinc-300 hover:text-white hover:bg-white/[0.08]"
-                : "text-red-400 hover:bg-red-500/15"
-          }`}
-        >
-          <NetIcon className="w-3.5 h-3.5" />
-        </motion.button>
-
-        <motion.button
-          whileTap={{ scale: 0.9 }}
-          type="button"
-          aria-label="Volume"
-          onClick={() => togglePanel({ type: "volume" })}
-          onWheel={handleVolumeWheel}
-          className={`flex items-center justify-center w-7 h-7 rounded-lg transition-colors cursor-pointer ${
-            activePanel?.type === "volume"
-              ? "bg-white/[0.15] text-white"
-              : audio?.masterMuted
-                ? "text-red-400 hover:bg-red-500/15"
-                : "text-zinc-300 hover:text-white hover:bg-white/[0.08]"
-          }`}
-        >
-          <VolumeIcon className="w-3.5 h-3.5" />
-        </motion.button>
-
-        <ClockButton
-          isVertical={isVertical}
-          isActive={activePanel?.type === "calendar"}
-          onClick={() => togglePanel({ type: "calendar" })}
-        />
-
-        <motion.button
-          whileTap={{ scale: 0.9 }}
-          type="button"
-          aria-label="Configurações"
-          onClick={() => togglePanel({ type: "settings" })}
-          className={`flex items-center justify-center w-6 h-7 rounded-lg transition-colors cursor-pointer ${
-            activePanel?.type === "settings"
-              ? "bg-white/[0.15] text-white"
-              : "text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08]"
-          }`}
-        >
-          <Settings className="w-3 h-3" />
-        </motion.button>
+      {/* End extremity */}
+      <div className="shrink-0 flex items-center justify-center">
+        {endExtremity}
       </div>
     </div>
   );
 
-  // ── Alignment & geometry classes ───────────────────────────────────────────
+  // Hover Window List positioning (anchored directly to hovered icon)
+  const hoverPopoverStyle = useMemo<React.CSSProperties>(() => {
+    if (!hoverWindow) return {};
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const popW = 300;
+    const popH = 220;
+    const gap = isDocked ? 54 : (config.floatingMargin || 10) + 56;
+
+    if (config.edge === "bottom") {
+      const left = Math.max(
+        10,
+        Math.min(hoverWindow.anchorCenterX - popW / 2, vw - popW - 10),
+      );
+      return { left, bottom: gap };
+    }
+    if (config.edge === "top") {
+      const left = Math.max(
+        10,
+        Math.min(hoverWindow.anchorCenterX - popW / 2, vw - popW - 10),
+      );
+      return { left, top: gap };
+    }
+    if (config.edge === "left") {
+      const top = Math.max(
+        10,
+        Math.min(hoverWindow.anchorCenterY - popH / 2, vh - popH - 10),
+      );
+      return { left: gap, top };
+    }
+    const top = Math.max(
+      10,
+      Math.min(hoverWindow.anchorCenterY - popH / 2, vh - popH - 10),
+    );
+    return { right: gap, top };
+  }, [hoverWindow, config.edge, config.floatingMargin, isDocked]);
+
+  const panelSlideOrigin = {
+    x: config.edge === "left" ? -12 : config.edge === "right" ? 12 : 0,
+    y: config.edge === "top" ? -12 : config.edge === "bottom" ? 12 : 0,
+  };
+
+  // ── Canvas alignment & floating margin ─────────────────────────────────────
   const canvasAlignClass =
     config.edge === "bottom"
       ? "items-end justify-center"
@@ -844,16 +989,337 @@ export default function App() {
           ? "items-center justify-start"
           : "items-center justify-end";
 
-  const pillMarginClass =
-    config.edge === "bottom"
-      ? "mb-2.5"
+  const pillMarginStyle: React.CSSProperties = isDocked
+    ? {}
+    : config.edge === "bottom"
+      ? { marginBottom: config.floatingMargin }
       : config.edge === "top"
-        ? "mt-2.5"
+        ? { marginTop: config.floatingMargin }
         : config.edge === "left"
-          ? "ml-2.5"
-          : "mr-2.5";
+          ? { marginLeft: config.floatingMargin }
+          : { marginRight: config.floatingMargin };
 
-  const pillFlexDir =
+  const dockedSizeClass =
+    config.edge === "bottom" || config.edge === "top"
+      ? "w-full h-[46px]"
+      : "h-full w-[52px]";
+
+  const hiddenOffset = getHiddenOffset(config.edge);
+
+  // ── Welded Notch Pixel geometry (fixed 344px panel + concave inverted border-radius!) ─
+  const effectivePanelExtent =
+    panelExtent > 0 ? panelExtent : isVertical ? 360 : 344;
+  const barWiderThanPanel =
+    isDocked || barExtent > effectivePanelExtent + 28;
+  const panelWiderThanBar =
+    !isDocked && barExtent > 0 && effectivePanelExtent > barExtent + 28;
+  const weldedSameExtent =
+    !isDocked && activePanel !== null && !barWiderThanPanel && !panelWiderThanBar;
+
+  const isStartPanel =
+    (activePanel?.type === "calendar" && !config.swapBarEnds) ||
+    (activePanel?.type === "control-center" && config.swapBarEnds);
+
+  const outerR = Math.max(18, (config.cornerRadius || 16) + 2);
+  const barR = isDocked ? 0 : config.cornerRadius || 16;
+
+  // Panel welded border-radius & overlap into bar
+  const panelWeldedStyle: React.CSSProperties = (() => {
+    const baseBg: React.CSSProperties = {
+      background:
+        "rgba(var(--borda-surface-rgb), var(--borda-surface-opacity))",
+      borderColor: "var(--borda-border)",
+      borderStyle: "solid",
+    };
+
+    if (panelWiderThanBar) {
+      // Panel is wider than the narrow pill below it: full rounded card on top
+      return {
+        ...baseBg,
+        borderWidth: "1px",
+        borderRadius: `${outerR}px`,
+      };
+    }
+
+    // Bar is wider (Docked or wide Pill) OR same width: panel welds flush into bar edge (0 seam!)
+    if (config.edge === "bottom") {
+      return {
+        ...baseBg,
+        borderTopWidth: "1px",
+        borderLeftWidth: "1px",
+        borderRightWidth: "1px",
+        borderBottomWidth: "0px",
+        borderRadius: `${outerR}px ${outerR}px 0 0`,
+        marginBottom: "-1px",
+        minWidth: weldedSameExtent ? `${barExtent}px` : undefined,
+      };
+    }
+    if (config.edge === "top") {
+      return {
+        ...baseBg,
+        borderBottomWidth: "1px",
+        borderLeftWidth: "1px",
+        borderRightWidth: "1px",
+        borderTopWidth: "0px",
+        borderRadius: `0 0 ${outerR}px ${outerR}px`,
+        marginTop: "-1px",
+        minWidth: weldedSameExtent ? `${barExtent}px` : undefined,
+      };
+    }
+    if (config.edge === "left") {
+      return {
+        ...baseBg,
+        borderTopWidth: "1px",
+        borderRightWidth: "1px",
+        borderBottomWidth: "1px",
+        borderLeftWidth: "0px",
+        borderRadius: `0 ${outerR}px ${outerR}px 0`,
+        marginLeft: "-1px",
+        minHeight: weldedSameExtent ? `${barExtent}px` : undefined,
+      };
+    }
+    return {
+      ...baseBg,
+      borderTopWidth: "1px",
+      borderLeftWidth: "1px",
+      borderBottomWidth: "1px",
+      borderRightWidth: "0px",
+      borderRadius: `${outerR}px 0 0 ${outerR}px`,
+      marginRight: "-1px",
+      minHeight: weldedSameExtent ? `${barExtent}px` : undefined,
+    };
+  })();
+
+  // Track welded state through exit animation so bar corners never snap early
+  useEffect(() => {
+    if (activePanel !== null) {
+      setPanelExiting(true);
+    }
+  }, [activePanel]);
+
+  const panelWeldedVisual = activePanel !== null || panelExiting;
+
+  // Bar welded border-radius & overlap when a wider panel sits above/beside a narrow pill
+  const barWeldedStyle: React.CSSProperties = (() => {
+    if (isDocked || !panelWeldedVisual) {
+      return { borderRadius: isDocked ? 0 : `${barR}px` };
+    }
+    if (barWiderThanPanel) {
+      return { borderRadius: `${barR}px` };
+    }
+    // Panel is wider OR same width: weld bar flush into the panel with 0 seam
+    if (config.edge === "bottom") {
+      return {
+        borderRadius: `0 0 ${barR}px ${barR}px`,
+        borderTopWidth: "0px",
+        marginTop: panelWiderThanBar ? "-1px" : undefined,
+      };
+    }
+    if (config.edge === "top") {
+      return {
+        borderRadius: `${barR}px ${barR}px 0 0`,
+        borderBottomWidth: "0px",
+        marginBottom: panelWiderThanBar ? "-1px" : undefined,
+      };
+    }
+    if (config.edge === "left") {
+      return {
+        borderRadius: `${barR}px 0 0 ${barR}px`,
+        borderRightWidth: "0px",
+        marginRight: panelWiderThanBar ? "-1px" : undefined,
+      };
+    }
+    return {
+      borderRadius: `0 ${barR}px ${barR}px 0`,
+      borderLeftWidth: "0px",
+      marginLeft: panelWiderThanBar ? "-1px" : undefined,
+    };
+  })();
+
+  const dockedPanelAlignClass = !isDocked
+    ? ""
+    : isVertical
+      ? isStartPanel
+        ? "self-start mt-5"
+        : "self-end mb-5"
+      : isStartPanel
+        ? "self-start ml-5"
+        : "self-end mr-5";
+
+  // ── Render active panel content ────────────────────────────────────────────
+  const renderActivePanelBody = () => {
+    if (!activePanel) return null;
+    if (activePanel.type === "calendar") {
+      return (
+        <CalendarPanel
+          now={calendarNow}
+          clock24h={config.clock24h}
+          notifications={notifications}
+          onActivateNotification={(item) => {
+            api
+              .activateNotification(item.id, item.hwnd, item.toastId)
+              .then(() =>
+                api.getNotifications().then(setNotifications).catch(() => {}),
+              )
+              .catch(() => {});
+            if (item.hwnd) {
+              setActivePanel(null);
+            }
+          }}
+          onDismissNotification={(item) => {
+            api
+              .dismissNotification(item.id, item.hwnd, item.toastId)
+              .then(() =>
+                api.getNotifications().then(setNotifications).catch(() => {}),
+              )
+              .catch(() => {});
+          }}
+          onClearAllNotifications={() => {
+            api
+              .clearAllNotifications()
+              .then(() =>
+                api.getNotifications().then(setNotifications).catch(() => {}),
+              )
+              .catch(() => {});
+          }}
+          onOpenNotificationSettings={() => {
+            api.openMsSettings("ms-settings:notifications").catch(() => {});
+            setActivePanel(null);
+          }}
+        />
+      );
+    }
+    return (
+      <ControlCenterPanel
+        config={config}
+        audio={audio}
+        media={media}
+        network={network}
+        system={system}
+        trayItems={trayItems}
+        onMasterVolume={throttledMasterVolume}
+        onMasterMute={(muted) => {
+          setAudio((prev) =>
+            prev ? { ...prev, masterMuted: muted } : prev,
+          );
+          api.setMasterMute(muted).catch(() => {});
+        }}
+        onAppVolume={(pid, vol) => {
+          setAudio((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  sessions: prev.sessions.map((s) =>
+                    s.pid === pid ? { ...s, volume: vol, muted: false } : s,
+                  ),
+                }
+              : prev,
+          );
+          api.setAppVolume(pid, vol).catch(() => {});
+        }}
+        onAppMute={(pid, muted) => {
+          setAudio((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  sessions: prev.sessions.map((s) =>
+                    s.pid === pid ? { ...s, muted } : s,
+                  ),
+                }
+              : prev,
+          );
+          api.setAppMute(pid, muted).catch(() => {});
+        }}
+        onSelectDevice={(id) => {
+          api
+            .setDefaultAudioDevice(id)
+            .then(() => api.getAudioState().then(setAudio))
+            .catch(() => {});
+        }}
+        onAudioDraggingChange={(dragging) => {
+          isDraggingAudioRef.current = dragging;
+        }}
+        onMediaCommand={(cmd) => {
+          api
+            .mediaCommand(cmd)
+            .then(() =>
+              setTimeout(
+                () => api.getMediaState().then(setMedia).catch(() => {}),
+                180,
+              ),
+            )
+            .catch(() => {});
+        }}
+        onToggleRadio={(kind) => {
+          api
+            .toggleRadio(kind)
+            .then(() => {
+              setTimeout(() => {
+                api.getSystemOverview().then(setSystem).catch(() => {});
+                api.getNetworkState().then(setNetwork).catch(() => {});
+              }, 350);
+            })
+            .catch(() => {});
+        }}
+        onBrightnessChange={throttledBrightness}
+        onBrightnessDraggingChange={(dragging) => {
+          isDraggingBrightnessRef.current = dragging;
+        }}
+        onTrayClick={(item, button, doubleClick = false) => {
+          api
+            .clickSystrayItem(
+              item.id,
+              button,
+              doubleClick,
+              item.pid,
+              item.exePath,
+            )
+            .catch(() => {});
+          if (button === "left") {
+            setActivePanel(null);
+          }
+        }}
+        onCloseTray={(item) => {
+          api
+            .closeSystrayItem(item.pid, item.exePath)
+            .then(() =>
+              setTimeout(
+                () =>
+                  api
+                    .getSystrayItems()
+                    .then(setTrayItems)
+                    .catch(() => {}),
+                350,
+              ),
+            )
+            .catch(() => {});
+        }}
+        onRefreshTray={() => {
+          api.getSystrayItems().then(setTrayItems).catch(() => {});
+        }}
+        onOpenNativeTray={() => {
+          api.openNativeTrayOverflow().catch(() => {});
+          setActivePanel(null);
+        }}
+        onOpenMsSettings={(uri) => {
+          api.openMsSettings(uri).catch(() => {});
+          setActivePanel(null);
+        }}
+        onPowerAction={(action) => {
+          setActivePanel(null);
+          api.powerAction(action).catch(() => {});
+        }}
+        onOpenSettingsWindow={() => {
+          setActivePanel(null);
+          api.openSettingsWindow().catch(() => {});
+        }}
+        onClose={() => setActivePanel(null)}
+        onQuitBorda={() => api.quitBorda().catch(() => {})}
+      />
+    );
+  };
+
+  const dockFlexDir =
     config.edge === "bottom"
       ? "flex-col"
       : config.edge === "top"
@@ -862,31 +1328,6 @@ export default function App() {
           ? "flex-row-reverse"
           : "flex-row";
 
-  const dockedBorderClass =
-    config.edge === "bottom"
-      ? "border-t w-full h-[46px]"
-      : config.edge === "top"
-        ? "border-b w-full h-[46px]"
-        : config.edge === "left"
-          ? "border-r h-full w-[50px]"
-          : "border-l h-full w-[50px]";
-
-  const dockedPopoverAlign = (() => {
-    const isWindowPanel = activePanel?.type === "windows";
-    if (config.edge === "bottom") {
-      return isWindowPanel ? "bottom-[54px] left-3" : "bottom-[54px] right-3";
-    }
-    if (config.edge === "top") {
-      return isWindowPanel ? "top-[54px] left-3" : "top-[54px] right-3";
-    }
-    if (config.edge === "left") {
-      return isWindowPanel ? "left-[58px] top-3" : "left-[58px] bottom-3";
-    }
-    return isWindowPanel ? "right-[58px] top-3" : "right-[58px] bottom-3";
-  })();
-
-  const hiddenOffset = getHiddenOffset(config.edge);
-
   return (
     <div
       className={`relative w-full h-full flex ${canvasAlignClass}`}
@@ -894,139 +1335,390 @@ export default function App() {
         if (e.target === e.currentTarget) {
           setActivePanel(null);
           setContextMenu(null);
+          setHoverWindow(null);
         }
       }}
     >
-      {/* ── PILL MODE ── */}
-      {!isDocked && (
-        <motion.div
-          initial={false}
-          animate={
-            visible
-              ? { x: 0, y: 0, opacity: 1 }
-              : { x: hiddenOffset.x, y: hiddenOffset.y, opacity: 0 }
-          }
-          transition={SPRING_ELASTIC}
-          onAnimationComplete={syncRects}
-          className={pillMarginClass}
-        >
+      {/* ── Hover-Only Grouped Window List Popover ── */}
+      <AnimatePresence onExitComplete={syncRects}>
+        {visible && !activePanel && !contextMenu && hoveredWindowsApp && (
           <motion.div
-            ref={islandRef}
-            layout
-            transition={SPRING_ELASTIC}
-            onLayoutAnimationComplete={syncRects}
-            className={`borda-surface flex ${pillFlexDir} items-center ${
-              activePanel ? "rounded-[22px] overflow-hidden" : "rounded-[18px]"
-            }`}
-          >
-            <AnimatePresence
-              mode="popLayout"
-              initial={false}
-              onExitComplete={syncRects}
-            >
-              {activePanel && (
-                <motion.div
-                  key={
-                    activePanel.type === "windows"
-                      ? `win-${activePanel.appId}`
-                      : activePanel.type
-                  }
-                  initial={{ opacity: 0, scale: 0.95 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.95 }}
-                  transition={SPRING_ELASTIC}
-                  className={`w-full flex justify-center ${
-                    config.edge === "bottom"
-                      ? "border-b border-white/[0.08]"
-                      : config.edge === "top"
-                        ? "border-t border-white/[0.08]"
-                        : config.edge === "left"
-                          ? "border-l border-white/[0.08]"
-                          : "border-r border-white/[0.08]"
-                  }`}
-                >
-                  {renderPanelContent()}
-                </motion.div>
-              )}
-            </AnimatePresence>
-
-            <div className="shrink-0">{mainStrip}</div>
-          </motion.div>
-        </motion.div>
-      )}
-
-      {/* ── DOCKED MODE ── */}
-      {isDocked && (
-        <>
-          <AnimatePresence mode="wait" onExitComplete={syncRects}>
-            {visible && activePanel && (
-              <motion.div
-                ref={dockedPopoverRef}
-                key={
-                  activePanel.type === "windows"
-                    ? `dock-win-${activePanel.appId}`
-                    : `dock-${activePanel.type}`
-                }
-                initial={{
-                  opacity: 0,
-                  scale: 0.93,
-                  y:
-                    config.edge === "top"
-                      ? -10
-                      : config.edge === "bottom"
-                        ? 10
-                        : 0,
-                  x:
-                    config.edge === "left"
-                      ? -10
-                      : config.edge === "right"
-                        ? 10
-                        : 0,
-                }}
-                animate={{ opacity: 1, scale: 1, x: 0, y: 0 }}
-                exit={{
-                  opacity: 0,
-                  scale: 0.93,
-                  y:
-                    config.edge === "top"
-                      ? -8
-                      : config.edge === "bottom"
-                        ? 8
-                        : 0,
-                  x:
-                    config.edge === "left"
-                      ? -8
-                      : config.edge === "right"
-                        ? 8
-                        : 0,
-                }}
-                transition={SPRING_ELASTIC}
-                onAnimationComplete={syncRects}
-                className={`fixed z-40 ${dockedPopoverAlign} borda-surface rounded-[18px] overflow-hidden`}
-              >
-                {renderPanelContent()}
-              </motion.div>
-            )}
-          </AnimatePresence>
-
-          <motion.div
-            ref={islandRef}
-            initial={false}
-            animate={
-              visible
-                ? { x: 0, y: 0, opacity: 1 }
-                : { x: hiddenOffset.x, y: hiddenOffset.y, opacity: 0 }
-            }
-            transition={SPRING_ELASTIC}
+            ref={hoverPopoverRef}
+            key={`hover-win-${hoveredWindowsApp.id}`}
+            initial={{
+              opacity: 0,
+              scale: 0.95,
+              x: panelSlideOrigin.x * 0.7,
+              y: panelSlideOrigin.y * 0.7,
+            }}
+            animate={{
+              opacity: 1,
+              scale: 1,
+              x: 0,
+              y: 0,
+              transition: { duration: 0.2, ease: EASE_BORDA },
+            }}
+            exit={{
+              opacity: 0,
+              scale: 0.96,
+              transition: { duration: 0.18, ease: EASE_CLOSE },
+            }}
+            onMouseEnter={() => clearHoverTimers()}
+            onMouseLeave={() => scheduleHoverClose()}
             onAnimationComplete={syncRects}
-            className={`borda-docked-surface ${dockedBorderClass}`}
+            style={{
+              ...hoverPopoverStyle,
+              borderRadius: `${Math.max(14, config.cornerRadius || 16)}px`,
+            }}
+            className="fixed z-40 borda-surface overflow-hidden"
           >
-            {mainStrip}
+            <WindowListPanel
+              app={hoveredWindowsApp}
+              onSelectWindow={(hwnd) => {
+                api.focusWindow(hwnd).catch(() => {});
+                clearHoverTimers();
+                setHoverWindow(null);
+              }}
+              onCloseWindow={(hwnd) => {
+                api.closeWindow(hwnd).catch(() => {});
+              }}
+              onLaunchNew={() => {
+                api
+                  .launchApp(hoveredWindowsApp.exePath, hoveredWindowsApp.args)
+                  .catch(() => {});
+                clearHoverTimers();
+                setHoverWindow(null);
+              }}
+            />
           </motion.div>
-        </>
-      )}
+        )}
+      </AnimatePresence>
 
-      {/* ── Right-click Context Menu (always positioned away from bar) ── */}
+      {/* ── Unified Welded Notch Assembly (Fixed-size Panel + Concave Inverted Corners + Bar) ── */}
+      <motion.div
+        key={`assembly-${config.edge}-${config.mode}`}
+        initial={false}
+        animate={
+          visible
+            ? { x: 0, y: 0, opacity: 1 }
+            : { x: hiddenOffset.x, y: hiddenOffset.y, opacity: 0 }
+        }
+        transition={visible ? TRANSITION_OPEN : TRANSITION_CLOSE}
+        onAnimationComplete={syncRects}
+        style={pillMarginStyle}
+        className={`flex ${dockFlexDir} ${
+          isDocked
+            ? isVertical
+              ? "h-full items-stretch"
+              : "w-full items-stretch"
+            : "items-center"
+        }`}
+      >
+        {/* Welded Fixed-Size Panel: true height/width retraction into the bar edge (ZERO step, ZERO ghost fade!) */}
+        <AnimatePresence
+          mode="wait"
+          initial={false}
+          onExitComplete={() => {
+            setPanelExiting(false);
+            syncRects();
+          }}
+        >
+          {activePanel && (
+            <motion.div
+              ref={panelPopoverRef}
+              key={`welded-panel-${activePanel.type}`}
+              initial={{ opacity: 0 }}
+              animate={{
+                opacity: 1,
+                transition: { duration: 0.12, ease: "easeOut" },
+              }}
+              exit={{
+                opacity: [1, 1, 0],
+                transition: {
+                  duration: 0.34,
+                  times: [0, 0.84, 1],
+                  ease: EASE_CLOSE,
+                },
+              }}
+              onAnimationComplete={syncRects}
+              style={panelWeldedStyle}
+              className={`relative overflow-visible shrink-0 ${
+                barWiderThanPanel ? "z-20" : "z-10"
+              } ${dockedPanelAlignClass}`}
+            >
+              {/* Concave inverted-radius ears grow out of & retract straight back into the bar border */}
+              {barWiderThanPanel && config.edge === "bottom" && (
+                <>
+                  <motion.div
+                    initial={{ scaleY: 0, opacity: 0 }}
+                    animate={{
+                      scaleY: 1,
+                      opacity: 1,
+                      transition: { duration: 0.32, ease: EASE_BORDA },
+                    }}
+                    exit={{
+                      scaleY: 0,
+                      opacity: 0,
+                      transition: { duration: 0.32, ease: EASE_CLOSE },
+                    }}
+                    style={{ transformOrigin: "bottom" }}
+                    className="pointer-events-none absolute bottom-[1px] right-[calc(100%-1px)]"
+                  >
+                    <InvertedCorner quadrant="br" />
+                  </motion.div>
+                  <motion.div
+                    initial={{ scaleY: 0, opacity: 0 }}
+                    animate={{
+                      scaleY: 1,
+                      opacity: 1,
+                      transition: { duration: 0.32, ease: EASE_BORDA },
+                    }}
+                    exit={{
+                      scaleY: 0,
+                      opacity: 0,
+                      transition: { duration: 0.32, ease: EASE_CLOSE },
+                    }}
+                    style={{ transformOrigin: "bottom" }}
+                    className="pointer-events-none absolute bottom-[1px] left-[calc(100%-1px)]"
+                  >
+                    <InvertedCorner quadrant="bl" />
+                  </motion.div>
+                </>
+              )}
+              {barWiderThanPanel && config.edge === "top" && (
+                <>
+                  <motion.div
+                    initial={{ scaleY: 0, opacity: 0 }}
+                    animate={{
+                      scaleY: 1,
+                      opacity: 1,
+                      transition: { duration: 0.32, ease: EASE_BORDA },
+                    }}
+                    exit={{
+                      scaleY: 0,
+                      opacity: 0,
+                      transition: { duration: 0.32, ease: EASE_CLOSE },
+                    }}
+                    style={{ transformOrigin: "top" }}
+                    className="pointer-events-none absolute top-[1px] right-[calc(100%-1px)]"
+                  >
+                    <InvertedCorner quadrant="tr" />
+                  </motion.div>
+                  <motion.div
+                    initial={{ scaleY: 0, opacity: 0 }}
+                    animate={{
+                      scaleY: 1,
+                      opacity: 1,
+                      transition: { duration: 0.32, ease: EASE_BORDA },
+                    }}
+                    exit={{
+                      scaleY: 0,
+                      opacity: 0,
+                      transition: { duration: 0.32, ease: EASE_CLOSE },
+                    }}
+                    style={{ transformOrigin: "top" }}
+                    className="pointer-events-none absolute top-[1px] left-[calc(100%-1px)]"
+                  >
+                    <InvertedCorner quadrant="tl" />
+                  </motion.div>
+                </>
+              )}
+              {barWiderThanPanel && config.edge === "left" && (
+                <>
+                  <motion.div
+                    initial={{ scaleX: 0, opacity: 0 }}
+                    animate={{
+                      scaleX: 1,
+                      opacity: 1,
+                      transition: { duration: 0.32, ease: EASE_BORDA },
+                    }}
+                    exit={{
+                      scaleX: 0,
+                      opacity: 0,
+                      transition: { duration: 0.32, ease: EASE_CLOSE },
+                    }}
+                    style={{ transformOrigin: "left" }}
+                    className="pointer-events-none absolute left-[1px] bottom-[calc(100%-1px)]"
+                  >
+                    <InvertedCorner quadrant="bl" />
+                  </motion.div>
+                  <motion.div
+                    initial={{ scaleX: 0, opacity: 0 }}
+                    animate={{
+                      scaleX: 1,
+                      opacity: 1,
+                      transition: { duration: 0.32, ease: EASE_BORDA },
+                    }}
+                    exit={{
+                      scaleX: 0,
+                      opacity: 0,
+                      transition: { duration: 0.32, ease: EASE_CLOSE },
+                    }}
+                    style={{ transformOrigin: "left" }}
+                    className="pointer-events-none absolute left-[1px] top-[calc(100%-1px)]"
+                  >
+                    <InvertedCorner quadrant="tl" />
+                  </motion.div>
+                </>
+              )}
+              {barWiderThanPanel && config.edge === "right" && (
+                <>
+                  <motion.div
+                    initial={{ scaleX: 0, opacity: 0 }}
+                    animate={{
+                      scaleX: 1,
+                      opacity: 1,
+                      transition: { duration: 0.32, ease: EASE_BORDA },
+                    }}
+                    exit={{
+                      scaleX: 0,
+                      opacity: 0,
+                      transition: { duration: 0.32, ease: EASE_CLOSE },
+                    }}
+                    style={{ transformOrigin: "right" }}
+                    className="pointer-events-none absolute right-[1px] bottom-[calc(100%-1px)]"
+                  >
+                    <InvertedCorner quadrant="br" />
+                  </motion.div>
+                  <motion.div
+                    initial={{ scaleX: 0, opacity: 0 }}
+                    animate={{
+                      scaleX: 1,
+                      opacity: 1,
+                      transition: { duration: 0.32, ease: EASE_BORDA },
+                    }}
+                    exit={{
+                      scaleX: 0,
+                      opacity: 0,
+                      transition: { duration: 0.32, ease: EASE_CLOSE },
+                    }}
+                    style={{ transformOrigin: "right" }}
+                    className="pointer-events-none absolute right-[1px] top-[calc(100%-1px)]"
+                  >
+                    <InvertedCorner quadrant="tr" />
+                  </motion.div>
+                </>
+              )}
+
+              <motion.div
+                initial={isVertical ? { width: 0 } : { height: 0 }}
+                animate={
+                  isVertical
+                    ? {
+                        width: "auto",
+                        transition: { duration: 0.42, ease: EASE_BORDA },
+                      }
+                    : {
+                        height: "auto",
+                        transition: { duration: 0.42, ease: EASE_BORDA },
+                      }
+                }
+                exit={
+                  isVertical
+                    ? {
+                        width: 0,
+                        transition: { duration: 0.34, ease: EASE_CLOSE },
+                      }
+                    : {
+                        height: 0,
+                        transition: { duration: 0.34, ease: EASE_CLOSE },
+                      }
+                }
+                className="overflow-hidden"
+              >
+                <motion.div
+                  initial={{
+                    opacity: 0,
+                    x: panelSlideOrigin.x * 0.5,
+                    y: panelSlideOrigin.y * 0.5,
+                  }}
+                  animate={{
+                    opacity: 1,
+                    x: 0,
+                    y: 0,
+                    transition: { duration: 0.26, ease: EASE_BORDA },
+                  }}
+                  exit={{
+                    opacity: 0,
+                    x: panelSlideOrigin.x * 0.35,
+                    y: panelSlideOrigin.y * 0.35,
+                    transition: { duration: 0.22, ease: EASE_CLOSE },
+                  }}
+                >
+                  {renderActivePanelBody()}
+                </motion.div>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Main Bar Surface (Pill or Full-Edge Docked) */}
+        <div
+          ref={barRef}
+          style={barWeldedStyle}
+          className={`relative overflow-visible shrink-0 ${
+            panelWiderThanBar ? "z-20" : "z-10"
+          } ${
+            isDocked
+              ? `borda-docked-surface ${dockedSizeClass}`
+              : "borda-surface"
+          }`}
+        >
+          {/* Concave inverted-radius ears when the fixed 344px panel is wider than a short pill */}
+          {panelWeldedVisual && panelWiderThanBar && config.edge === "bottom" && (
+            <>
+              <InvertedCorner
+                quadrant="tr"
+                className="absolute top-[1px] right-[calc(100%-1px)]"
+              />
+              <InvertedCorner
+                quadrant="tl"
+                className="absolute top-[1px] left-[calc(100%-1px)]"
+              />
+            </>
+          )}
+          {panelWeldedVisual && panelWiderThanBar && config.edge === "top" && (
+            <>
+              <InvertedCorner
+                quadrant="br"
+                className="absolute bottom-[1px] right-[calc(100%-1px)]"
+              />
+              <InvertedCorner
+                quadrant="bl"
+                className="absolute bottom-[1px] left-[calc(100%-1px)]"
+              />
+            </>
+          )}
+          {panelWeldedVisual && panelWiderThanBar && config.edge === "left" && (
+            <>
+              <InvertedCorner
+                quadrant="br"
+                className="absolute right-[1px] bottom-[calc(100%-1px)]"
+              />
+              <InvertedCorner
+                quadrant="tr"
+                className="absolute right-[1px] top-[calc(100%-1px)]"
+              />
+            </>
+          )}
+          {panelWeldedVisual && panelWiderThanBar && config.edge === "right" && (
+            <>
+              <InvertedCorner
+                quadrant="bl"
+                className="absolute left-[1px] bottom-[calc(100%-1px)]"
+              />
+              <InvertedCorner
+                quadrant="tl"
+                className="absolute left-[1px] top-[calc(100%-1px)]"
+              />
+            </>
+          )}
+
+          {mainStrip}
+        </div>
+      </motion.div>
+
+      {/* ── Right-click Context Menu ── */}
       <AnimatePresence onExitComplete={syncRects}>
         {contextMenu && (
           <AppContextMenu
@@ -1046,7 +1738,10 @@ export default function App() {
             onCloseAll={(app) => {
               app.windows.forEach((w) => api.closeWindow(w.hwnd).catch(() => {}));
             }}
-            onOpenSettings={() => setActivePanel({ type: "settings" })}
+            onOpenSettings={() => {
+              setContextMenu(null);
+              api.openSettingsWindow().catch(() => {});
+            }}
             onToggleMode={() =>
               handleUpdateConfig({ mode: isDocked ? "pill" : "docked" })
             }

@@ -5,12 +5,13 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    GetCursorPos, GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -80,24 +81,52 @@ pub fn set_click_through(app: &AppHandle, ignore_cursor: bool) {
     }
 }
 
+pub fn compute_canvas_for_edge(edge: Edge, monitor: &MonitorBounds) -> (i32, i32, i32, i32) {
+    let vertical_depth = (650.0 * monitor.scale_factor).round() as i32;
+    let horizontal_depth = (640.0 * monitor.scale_factor).round() as i32;
+    match edge {
+        Edge::Top => (
+            monitor.x,
+            monitor.y,
+            monitor.width,
+            horizontal_depth.min(monitor.height),
+        ),
+        Edge::Bottom => {
+            let h = horizontal_depth.min(monitor.height);
+            (monitor.x, monitor.y + monitor.height - h, monitor.width, h)
+        }
+        Edge::Left => (
+            monitor.x,
+            monitor.y,
+            vertical_depth.min(monitor.width),
+            monitor.height,
+        ),
+        Edge::Right => {
+            let w = vertical_depth.min(monitor.width);
+            (monitor.x + monitor.width - w, monitor.y, w, monitor.height)
+        }
+    }
+}
+
 pub fn position_canvas_for_edge(
+    app: &AppHandle,
     hwnd_val: isize,
     edge: Edge,
     monitor: &MonitorBounds,
 ) -> (i32, i32, i32, i32) {
-    let canvas_depth = (480.0 * monitor.scale_factor).round() as i32;
-    let (x, y, w, h) = match edge {
-        Edge::Top => (monitor.x, monitor.y, monitor.width, canvas_depth.min(monitor.height)),
-        Edge::Bottom => {
-            let h = canvas_depth.min(monitor.height);
-            (monitor.x, monitor.y + monitor.height - h, monitor.width, h)
-        }
-        Edge::Left => (monitor.x, monitor.y, canvas_depth.min(monitor.width), monitor.height),
-        Edge::Right => {
-            let w = canvas_depth.min(monitor.width);
-            (monitor.x + monitor.width - w, monitor.y, w, monitor.height)
-        }
-    };
+    let (x, y, w, h) = compute_canvas_for_edge(edge, monitor);
+
+    // Resize & position via Tauri WebviewWindow first so Tao & WebView2 controller bounds
+    // match exact physical pixels (prevents bottom/edge gaps on 125%/150%/175% DPI scaling).
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+            w.max(1) as u32,
+            h.max(1) as u32,
+        )));
+        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            x, y,
+        )));
+    }
 
     if hwnd_val != 0 {
         unsafe {
@@ -170,8 +199,47 @@ pub fn start_hit_test_loop(app: AppHandle, state: Arc<Mutex<HitTestState>>) {
                 let mon = st.monitor;
                 let scale = mon.scale_factor.max(0.5);
 
-                let local_x = (pt.x - st.canvas_x) as f64 / scale;
-                let local_y = (pt.y - st.canvas_y) as f64 / scale;
+                // Always verify live window bounds against desired canvas bounds:
+                // Windows SPI_SETWORKAREA / AppBar updates can shove top-level windows up
+                // into the work area; snap immediately back to the true monitor edge AND
+                // compute hit-testing from the real HWND rect so click-through can never drift!
+                let mut actual_x = st.canvas_x;
+                let mut actual_y = st.canvas_y;
+                if st.borda_hwnd != 0 {
+                    let hwnd = HWND(st.borda_hwnd as *mut std::ffi::c_void);
+                    let mut wr = RECT::default();
+                    if unsafe { GetWindowRect(hwnd, &mut wr).is_ok() } {
+                        let wr_w = wr.right - wr.left;
+                        let wr_h = wr.bottom - wr.top;
+                        if wr.left != st.canvas_x
+                            || wr.top != st.canvas_y
+                            || wr_w != st.canvas_w
+                            || wr_h != st.canvas_h
+                        {
+                            unsafe {
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    HWND_TOPMOST,
+                                    st.canvas_x,
+                                    st.canvas_y,
+                                    st.canvas_w,
+                                    st.canvas_h,
+                                    SWP_NOACTIVATE,
+                                );
+                                if GetWindowRect(hwnd, &mut wr).is_ok() {
+                                    actual_x = wr.left;
+                                    actual_y = wr.top;
+                                }
+                            }
+                        } else {
+                            actual_x = wr.left;
+                            actual_y = wr.top;
+                        }
+                    }
+                }
+
+                let local_x = (pt.x - actual_x) as f64 / scale;
+                let local_y = (pt.y - actual_y) as f64 / scale;
 
                 let click_pad = 3.0;
                 let inside_click = st.interactive_rects.iter().any(|r| {

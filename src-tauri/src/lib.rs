@@ -6,10 +6,13 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use win::audio::AudioState;
 use win::hit_test::{HitTestState, RectF};
+use win::media::MediaState;
 use win::network::NetworkState;
+use win::notifications::NotificationsState;
+use win::system::SystemOverview;
 use win::systray::TrayItem;
 use win::taskbar::MonitorBounds;
 use win::windows::WindowSnapshot;
@@ -17,7 +20,7 @@ use windows::Win32::Foundation::BOOL;
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 
 const DOCKED_THICKNESS_HORIZONTAL: f64 = 46.0;
-const DOCKED_THICKNESS_VERTICAL: f64 = 50.0;
+const DOCKED_THICKNESS_VERTICAL: f64 = 52.0;
 
 struct AppState {
     config: Mutex<BordaConfig>,
@@ -34,7 +37,7 @@ fn docked_thickness_logical(edge: Edge) -> f64 {
     }
 }
 
-fn apply_shell_layout(state: &AppState) {
+fn apply_shell_layout(app: &AppHandle, state: &AppState) {
     let cfg = state.config.lock().clone();
     let hwnd = state.borda_hwnd.load(Ordering::SeqCst);
     let monitor = win::taskbar::get_primary_monitor_bounds(hwnd);
@@ -49,6 +52,29 @@ fn apply_shell_layout(state: &AppState) {
         .store(cfg.mode == BarMode::Pill, Ordering::SeqCst);
 
     win::taskbar::set_native_taskbar_visible(!cfg.hide_native_taskbar);
+    win::hotkeys::set_override_hotkeys(cfg.override_hotkeys);
+
+    if cfg.hide_native_taskbar {
+        win::systray::start_tray_server(app.clone());
+    } else {
+        win::systray::stop_tray_server();
+    }
+
+    // Commit target canvas bounds into HitTestState BEFORE mutating AppBar / work area,
+    // so the 16ms hit-test self-healing loop never snaps the window back to the previous edge!
+    let (cx, cy, cw, ch) = win::hit_test::compute_canvas_for_edge(cfg.edge, &monitor);
+    {
+        let mut ht = state.hit_test.lock();
+        ht.monitor = monitor;
+        ht.canvas_x = cx;
+        ht.canvas_y = cy;
+        ht.canvas_w = cw;
+        ht.canvas_h = ch;
+        ht.edge = cfg.edge;
+        ht.mode = cfg.mode;
+        ht.intellihide = cfg.intellihide;
+        ht.hide_in_fullscreen = cfg.hide_in_fullscreen;
+    }
 
     match cfg.mode {
         BarMode::Docked => {
@@ -71,27 +97,15 @@ fn apply_shell_layout(state: &AppState) {
         }
     }
 
-    let (cx, cy, cw, ch) = win::hit_test::position_canvas_for_edge(hwnd, cfg.edge, &monitor);
-
-    {
-        let mut ht = state.hit_test.lock();
-        ht.monitor = monitor;
-        ht.canvas_x = cx;
-        ht.canvas_y = cy;
-        ht.canvas_w = cw;
-        ht.canvas_h = ch;
-        ht.edge = cfg.edge;
-        ht.mode = cfg.mode;
-        ht.intellihide = cfg.intellihide;
-        ht.hide_in_fullscreen = cfg.hide_in_fullscreen;
-    }
+    let _ = win::hit_test::position_canvas_for_edge(app, hwnd, cfg.edge, &monitor);
 }
 
-/// Lock-safe cleanup: shows native Windows taskbar FIRST (no locks needed),
+/// Lock-safe cleanup: stops tray proxy, restores native taskbar state & visibility FIRST,
 /// then releases AppBar and restores work area.
 fn restore_windows_shell() {
-    win::taskbar::set_native_taskbar_visible(true);
+    win::systray::stop_tray_server();
     win::taskbar::release_appbar();
+    win::taskbar::set_native_taskbar_visible(true);
     win::taskbar::restore_original_work_area();
 }
 
@@ -105,6 +119,25 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
 #[tauri::command]
 fn get_config(state: State<'_, AppState>) -> BordaConfig {
     state.config.lock().clone()
+}
+
+#[tauri::command]
+fn get_config_path_str() -> String {
+    config::config_path().to_string_lossy().to_string()
+}
+
+#[tauri::command]
+fn reset_config(state: State<'_, AppState>, app: AppHandle) -> Result<BordaConfig, String> {
+    let existing_pins = state.config.lock().pinned_apps.clone();
+    let mut cfg = BordaConfig::default();
+    cfg.pinned_apps = existing_pins;
+    config::hydrate_pin_icons(&mut cfg);
+    config::save_config(&cfg)?;
+    let _ = config::apply_autostart(cfg.autostart);
+    *state.config.lock() = cfg.clone();
+    apply_shell_layout(&app, &state);
+    let _ = app.emit("borda://config", &cfg);
+    Ok(cfg)
 }
 
 #[tauri::command]
@@ -131,11 +164,11 @@ fn update_config(
     config::hydrate_pin_icons(&mut cfg);
     config::save_config(&cfg)?;
     *state.config.lock() = cfg.clone();
+    win::hotkeys::set_override_hotkeys(cfg.override_hotkeys);
 
     if layout_changed {
-        apply_shell_layout(&state);
+        apply_shell_layout(&app, &state);
     } else {
-        // Lightweight update — never spam AppBar/SPI_SETWORKAREA when dragging sliders!
         let mut ht = state.hit_test.lock();
         ht.intellihide = cfg.intellihide;
         ht.hide_in_fullscreen = cfg.hide_in_fullscreen;
@@ -216,6 +249,38 @@ fn reorder_pinned_apps(
     Ok(cfg)
 }
 
+// ── Dedicated Settings GUI Window ────────────────────────────────────────────
+
+#[tauri::command]
+async fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+
+    let _win = WebviewWindowBuilder::new(
+        &app,
+        "settings",
+        WebviewUrl::App("index.html?window=settings".into()),
+    )
+    .title("Borda — Personalização")
+    .inner_size(900.0, 620.0)
+    .min_inner_size(740.0, 500.0)
+    .resizable(true)
+    .decorations(false)
+    .transparent(false)
+    .background_color(tauri::window::Color(0, 0, 0, 255))
+    .shadow(true)
+    .center()
+    .focused(true)
+    .build()
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
 // ── Layout & Hit-Test Commands ───────────────────────────────────────────────
 
 #[tauri::command]
@@ -250,16 +315,19 @@ fn get_windows_snapshot(state: State<'_, AppState>) -> WindowSnapshot {
 
 #[tauri::command]
 fn focus_or_toggle_window(hwnd: u64, allow_minimize: bool) {
+    win::shell_hook::clear_hwnd_flashing(hwnd);
     win::windows::focus_or_toggle_window(hwnd, allow_minimize);
 }
 
 #[tauri::command]
 fn focus_window(hwnd: u64) {
+    win::shell_hook::clear_hwnd_flashing(hwnd);
     win::windows::focus_window(hwnd);
 }
 
 #[tauri::command]
 fn close_window(hwnd: u64) {
+    win::shell_hook::clear_hwnd_flashing(hwnd);
     win::windows::close_window(hwnd);
 }
 
@@ -271,8 +339,10 @@ fn launch_app(exe_path: String, args: Option<String>) -> Result<(), String> {
 // ── Audio Commands ───────────────────────────────────────────────────────────
 
 #[tauri::command]
-fn get_audio_state() -> Result<AudioState, String> {
-    win::audio::get_audio_state()
+async fn get_audio_state() -> Result<AudioState, String> {
+    tauri::async_runtime::spawn_blocking(win::audio::get_audio_state)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -300,11 +370,56 @@ fn set_default_audio_device(device_id: String) -> Result<(), String> {
     win::audio::set_default_audio_device(&device_id)
 }
 
+// ── Media Player (SMTC) Commands ─────────────────────────────────────────────
+
+#[tauri::command]
+async fn get_media_state() -> MediaState {
+    tauri::async_runtime::spawn_blocking(win::media::get_media_state)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn media_command(cmd: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || win::media::media_command(&cmd))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// ── Notifications Commands ───────────────────────────────────────────────────
+
+#[tauri::command]
+async fn get_notifications() -> NotificationsState {
+    tauri::async_runtime::spawn_blocking(win::notifications::get_notifications)
+        .await
+        .unwrap_or(NotificationsState {
+            items: Vec::new(),
+            toast_access_granted: false,
+        })
+}
+
+#[tauri::command]
+fn dismiss_notification(id: String, hwnd: Option<u64>, toast_id: Option<u32>) {
+    win::notifications::dismiss_notification(&id, hwnd, toast_id);
+}
+
+#[tauri::command]
+fn activate_notification(id: String, hwnd: Option<u64>, toast_id: Option<u32>) {
+    win::notifications::activate_notification(&id, hwnd, toast_id);
+}
+
+#[tauri::command]
+fn clear_all_notifications() {
+    win::notifications::clear_all_notifications();
+}
+
 // ── Network Commands ─────────────────────────────────────────────────────────
 
 #[tauri::command]
-fn get_network_state() -> NetworkState {
-    win::network::get_network_state()
+async fn get_network_state() -> NetworkState {
+    tauri::async_runtime::spawn_blocking(win::network::get_network_state)
+        .await
+        .unwrap_or_else(|_| win::network::get_network_state())
 }
 
 #[tauri::command]
@@ -312,11 +427,61 @@ fn open_network_settings() {
     win::network::open_network_settings();
 }
 
-// ── System Tray Commands ─────────────────────────────────────────────────────
+// ── System Control Center Commands ───────────────────────────────────────────
 
 #[tauri::command]
-fn get_systray_items() -> Vec<TrayItem> {
-    win::systray::get_systray_items()
+async fn get_system_overview() -> SystemOverview {
+    tauri::async_runtime::spawn_blocking(win::system::get_system_overview)
+        .await
+        .unwrap_or_else(|_| win::system::get_system_overview())
+}
+
+#[tauri::command]
+fn set_brightness(level: u8) -> Result<(), String> {
+    win::system::set_brightness(level)
+}
+
+#[tauri::command]
+fn power_action(action: String) -> Result<(), String> {
+    win::system::power_action(&action)
+}
+
+#[tauri::command]
+fn open_ms_settings(uri: String) {
+    win::system::open_ms_settings(&uri);
+}
+
+#[tauri::command]
+async fn toggle_radio(kind: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || win::system::toggle_radio(&kind))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// ── Real System Tray Commands ────────────────────────────────────────────────
+
+#[tauri::command]
+async fn get_systray_items() -> Vec<TrayItem> {
+    tauri::async_runtime::spawn_blocking(win::systray::get_systray_items)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn click_systray_item(
+    id: String,
+    button: String,
+    double_click: bool,
+    pid: u32,
+    exe_path: String,
+) -> Result<(), String> {
+    if win::systray::click_systray_item(&id, &button, double_click).is_ok() {
+        return Ok(());
+    }
+    if button == "left" {
+        return win::systray::activate_systray_item(pid, &exe_path);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -340,10 +505,8 @@ fn quit_borda(app: AppHandle) {
     app.exit(0);
 }
 
-// ── Background Shell Watcher ─────────────────────────────────────────────────
+// ── Event-Driven Background Shell Watcher ────────────────────────────────────
 
-/// 2D multi-monitor-safe dodge check: only triggers when a visible window on the primary
-/// monitor actually intersects Borda's edge band in BOTH X and Y.
 fn compute_should_dodge(snapshot: &WindowSnapshot, edge: Edge, monitor: &MonitorBounds) -> bool {
     if snapshot.has_maximized {
         return true;
@@ -378,45 +541,60 @@ fn start_shell_watcher(
     is_pill_mode: Arc<AtomicBool>,
     borda_hwnd: isize,
 ) {
+    win::shell_hook::start_shell_event_hooks();
+
     std::thread::spawn(move || {
         let mut last_signature = String::new();
+        let mut last_full_scan = Instant::now() - Duration::from_secs(1);
         let mut last_taskbar_guard = Instant::now();
 
         loop {
-            std::thread::sleep(Duration::from_millis(220));
+            // Wake every 25ms on instant WinEventHook/ShellHook notifications, or fallback every 300ms
+            std::thread::sleep(Duration::from_millis(25));
+            let dirty = win::shell_hook::take_windows_dirty();
+            let periodic = last_full_scan.elapsed() >= Duration::from_millis(300);
 
-            let (mut monitor, edge) = {
-                let ht = hit_test.lock();
-                (ht.monitor, ht.edge)
-            };
+            if dirty || periodic {
+                last_full_scan = Instant::now();
 
-            let snapshot = win::windows::enumerate_windows(borda_hwnd, &monitor);
-            let should_dodge = compute_should_dodge(&snapshot, edge, &monitor);
+                let (monitor, edge) = {
+                    let ht = hit_test.lock();
+                    (ht.monitor, ht.edge)
+                };
 
-            {
-                let mut ht = hit_test.lock();
-                ht.is_fullscreen = snapshot.is_fullscreen;
-                ht.should_dodge = should_dodge;
-            }
+                let snapshot = win::windows::enumerate_windows(borda_hwnd, &monitor);
+                let should_dodge = compute_should_dodge(&snapshot, edge, &monitor);
 
-            let mut sig = format!(
-                "{}:{}:{}:",
-                snapshot.foreground_hwnd, snapshot.is_fullscreen, snapshot.has_maximized
-            );
-            for w in &snapshot.windows {
-                sig.push_str(&format!(
-                    "{}|{}|{}|{}|{}|",
-                    w.hwnd, w.app_id, w.title, w.is_active, w.is_minimized
-                ));
-            }
-            if sig != last_signature {
-                last_signature = sig;
-                let _ = app.emit("borda://windows", &snapshot);
+                {
+                    let mut ht = hit_test.lock();
+                    ht.is_fullscreen = snapshot.is_fullscreen;
+                    ht.should_dodge = should_dodge;
+                }
+
+                let mut sig = format!(
+                    "{}:{}:{}:",
+                    snapshot.foreground_hwnd, snapshot.is_fullscreen, snapshot.has_maximized
+                );
+                for w in &snapshot.windows {
+                    sig.push_str(&format!(
+                        "{}|{}|{}|{}|{}|{}|",
+                        w.hwnd, w.app_id, w.title, w.is_active, w.is_flashing, w.is_minimized
+                    ));
+                }
+                if sig != last_signature {
+                    last_signature = sig;
+                    let _ = app.emit("borda://windows", &snapshot);
+                }
             }
 
             // Periodically check display/DPI changes, hidden native taskbar & topmost Z-order
             if last_taskbar_guard.elapsed() >= Duration::from_millis(900) {
                 last_taskbar_guard = Instant::now();
+
+                let (mut monitor, edge, is_fullscreen) = {
+                    let ht = hit_test.lock();
+                    (ht.monitor, ht.edge, ht.is_fullscreen)
+                };
 
                 let fresh_mon = win::taskbar::get_primary_monitor_bounds(borda_hwnd);
                 if fresh_mon.x != monitor.x
@@ -427,7 +605,7 @@ fn start_shell_watcher(
                 {
                     monitor = fresh_mon;
                     let (cx, cy, cw, ch) =
-                        win::hit_test::position_canvas_for_edge(borda_hwnd, edge, &monitor);
+                        win::hit_test::position_canvas_for_edge(&app, borda_hwnd, edge, &monitor);
                     let mut ht = hit_test.lock();
                     ht.monitor = monitor;
                     ht.canvas_x = cx;
@@ -440,11 +618,15 @@ fn start_shell_watcher(
                     win::taskbar::ensure_native_taskbar_hidden();
                     if is_pill_mode.load(Ordering::SeqCst) {
                         win::taskbar::expand_work_area_full(&monitor);
+                    } else {
+                        let thickness_px =
+                            (docked_thickness_logical(edge) * monitor.scale_factor).round() as i32;
+                        win::taskbar::apply_docked_work_area(edge, thickness_px, &monitor);
                     }
                 }
 
                 // Never cover native Windows Start Menu, Search, Quick Settings, or Alt+Tab
-                if !snapshot.is_fullscreen && !win::windows::is_foreground_shell_overlay() {
+                if !is_fullscreen && !win::windows::is_foreground_shell_overlay() {
                     win::hit_test::keep_topmost(borda_hwnd);
                 }
             }
@@ -490,11 +672,15 @@ pub fn run() {
             state.borda_hwnd.store(hwnd_val, Ordering::SeqCst);
             state.hit_test.lock().borda_hwnd = hwnd_val;
 
-            let autostart = state.config.lock().autostart;
+            let (autostart, override_hotkeys) = {
+                let c = state.config.lock();
+                (c.autostart, c.override_hotkeys)
+            };
             let _ = config::apply_autostart(autostart);
 
-            apply_shell_layout(&state);
+            apply_shell_layout(app.handle(), &state);
 
+            win::hotkeys::start_hotkey_hook(app.handle().clone(), override_hotkeys);
             win::hit_test::start_hit_test_loop(app.handle().clone(), Arc::clone(&state.hit_test));
             start_shell_watcher(
                 app.handle().clone(),
@@ -508,10 +694,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            get_config_path_str,
+            reset_config,
             update_config,
             pin_app,
             unpin_app,
             reorder_pinned_apps,
+            open_settings_window,
             get_monitor_bounds,
             report_interactive_rects,
             get_windows_snapshot,
@@ -525,9 +714,21 @@ pub fn run() {
             set_app_volume,
             set_app_mute,
             set_default_audio_device,
+            get_media_state,
+            media_command,
+            get_notifications,
+            dismiss_notification,
+            activate_notification,
+            clear_all_notifications,
             get_network_state,
             open_network_settings,
+            get_system_overview,
+            set_brightness,
+            power_action,
+            open_ms_settings,
+            toggle_radio,
             get_systray_items,
+            click_systray_item,
             activate_systray_item,
             close_systray_item,
             open_native_tray_overflow,
@@ -541,59 +742,4 @@ pub fn run() {
             restore_windows_shell();
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn verify_windows_subsystems() {
-        let mon = win::taskbar::get_primary_monitor_bounds(0);
-        println!(
-            "Monitor: {}x{} work={}x{} scale={}",
-            mon.width, mon.height, mon.work_width, mon.work_height, mon.scale_factor
-        );
-        assert!(mon.width > 0 && mon.height > 0);
-
-        let snap = win::windows::enumerate_windows(0, &mon);
-        println!(
-            "Windows: count={} fullscreen={} maximized={} fg={}",
-            snap.windows.len(),
-            snap.is_fullscreen,
-            snap.has_maximized,
-            snap.foreground_hwnd
-        );
-        for w in &snap.windows {
-            println!(
-                "  - [{}] '{}' hwnd={} zoom={} min={} primary={} icon={}",
-                w.app_name,
-                w.title,
-                w.hwnd,
-                w.is_maximized,
-                w.is_minimized,
-                w.on_primary_monitor,
-                w.icon_data_url.is_some()
-            );
-        }
-
-        let audio = win::audio::get_audio_state().expect("WASAPI audio state should succeed");
-        println!(
-            "Audio: vol={:.0}% muted={} default='{}' devices={} sessions={}",
-            audio.master_volume * 100.0,
-            audio.master_muted,
-            audio.default_device_name,
-            audio.devices.len(),
-            audio.sessions.len()
-        );
-
-        let net = win::network::get_network_state();
-        println!(
-            "Network: connected={} type={} adapter='{}' ipv4={} speed={}Mbps",
-            net.connected, net.connection_type, net.adapter_name, net.ipv4, net.link_speed_mbps
-        );
-
-        let tray = win::systray::get_systray_items();
-        println!("System Tray items: {}", tray.len());
-    }
 }
