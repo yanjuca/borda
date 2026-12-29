@@ -1,0 +1,224 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarMode {
+    Pill,
+    Docked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PillScale {
+    Compact,
+    Normal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedApp {
+    pub id: String,
+    pub name: String,
+    pub exe_path: String,
+    #[serde(default)]
+    pub args: Option<String>,
+    #[serde(default)]
+    pub icon_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BordaConfig {
+    pub edge: Edge,
+    pub mode: BarMode,
+    pub intellihide: bool,
+    pub hide_in_fullscreen: bool,
+    pub hide_native_taskbar: bool,
+    pub magnification: f32,
+    pub pill_scale: PillScale,
+    pub autostart: bool,
+    pub pinned_apps: Vec<PinnedApp>,
+}
+
+impl Default for BordaConfig {
+    fn default() -> Self {
+        Self {
+            edge: Edge::Bottom,
+            mode: BarMode::Pill,
+            intellihide: true,
+            hide_in_fullscreen: true,
+            hide_native_taskbar: true,
+            magnification: 0.35,
+            pill_scale: PillScale::Compact,
+            autostart: true,
+            pinned_apps: Vec::new(),
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("Borda").join("config.json")
+}
+
+pub fn load_or_create_config() -> BordaConfig {
+    let path = config_path();
+    if path.exists() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(mut cfg) = serde_json::from_str::<BordaConfig>(&raw) {
+                // Hydrate icons for pinned apps
+                for pin in &mut cfg.pinned_apps {
+                    if pin.icon_data_url.is_none() {
+                        pin.icon_data_url = crate::win::icons::get_icon_for_path(&pin.exe_path);
+                    }
+                }
+                return cfg;
+            }
+        }
+    }
+
+    let mut cfg = BordaConfig::default();
+    cfg.pinned_apps = seed_pinned_apps_from_windows();
+    let _ = save_config(&cfg);
+    cfg
+}
+
+pub fn save_config(cfg: &BordaConfig) -> Result<(), String> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // Strip icon data URLs before persisting to keep config.json super clean and small
+    let mut to_save = cfg.clone();
+    for pin in &mut to_save.pinned_apps {
+        pin.icon_data_url = None;
+    }
+    let json = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
+    fs::write(&path, json).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn seed_pinned_apps_from_windows() -> Vec<PinnedApp> {
+    let mut pins = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(roaming) = dirs::config_dir() {
+        let taskbar_pins_dir = roaming
+            .join("Microsoft")
+            .join("Internet Explorer")
+            .join("Quick Launch")
+            .join("User Pinned")
+            .join("TaskBar");
+
+        if let Ok(entries) = fs::read_dir(&taskbar_pins_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false)
+                {
+                    if let Some((target, args)) = crate::win::windows::resolve_shortcut(&p) {
+                        let id = target.to_lowercase();
+                        if !target.is_empty() && seen.insert(id.clone()) {
+                            let name = p
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("App")
+                                .to_string();
+                            let icon_data_url = crate::win::icons::get_icon_for_path(&target);
+                            pins.push(PinnedApp {
+                                id,
+                                name,
+                                exe_path: target,
+                                args,
+                                icon_data_url,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if pins.is_empty() {
+        let explorer = r"C:\Windows\explorer.exe".to_string();
+        pins.push(PinnedApp {
+            id: explorer.to_lowercase(),
+            name: "Explorador de Arquivos".to_string(),
+            icon_data_url: crate::win::icons::get_icon_for_path(&explorer),
+            exe_path: explorer,
+            args: None,
+        });
+    }
+
+    pins
+}
+
+pub fn apply_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            KEY_SET_VALUE, REG_SZ,
+        };
+
+        let subkey: Vec<u16> = OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Run")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let value_name: Vec<u16> = OsStr::new("Borda")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let mut hkey = HKEY::default();
+            let status = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            );
+            if status.is_err() {
+                return Err(format!("Falha ao abrir registro de autostart: {:?}", status));
+            }
+
+            let res = if enabled {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let cmd = format!("\"{}\"", exe.to_string_lossy());
+                let wide: Vec<u16> = OsStr::new(&cmd)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let bytes =
+                    std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), 0, REG_SZ, Some(bytes))
+            } else {
+                let _ = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
+                windows::Win32::Foundation::ERROR_SUCCESS
+            };
+
+            let _ = RegCloseKey(hkey);
+            if res.is_err() {
+                return Err(format!("Falha ao salvar autostart: {:?}", res));
+            }
+        }
+    }
+    Ok(())
+}
