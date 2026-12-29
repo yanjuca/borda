@@ -983,7 +983,7 @@ export const SettingsApp: React.FC = () => {
                         Borda Shell
                       </div>
                       <div className="text-[12px] text-zinc-500 mt-1">
-                        v0.1.0 · Tauri v2 + Rust Win32 + React
+                        v0.1.1 · Tauri v2 + Rust Win32 + React
                       </div>
                     </div>
                     <span className="text-[11px] px-2.5 py-1 rounded-full borda-accent-tile font-medium">

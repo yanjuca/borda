@@ -251,16 +251,29 @@ fn reorder_pinned_apps(
 
 // ── Dedicated Settings GUI Window ────────────────────────────────────────────
 
+fn force_foreground_window(win: &tauri::WebviewWindow) {
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+    if let Ok(hwnd) = win.hwnd() {
+        let raw = hwnd.0 as u64;
+        win::windows::focus_window(raw);
+        // Second pass after WebView2 finishes presenting so Windows never leaves it behind another app
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            win::windows::focus_window(raw);
+        });
+    }
+}
+
 #[tauri::command]
 async fn open_settings_window(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+        force_foreground_window(&win);
         return Ok(());
     }
 
-    let _win = WebviewWindowBuilder::new(
+    let win = WebviewWindowBuilder::new(
         &app,
         "settings",
         WebviewUrl::App("index.html?window=settings".into()),
@@ -277,6 +290,8 @@ async fn open_settings_window(app: AppHandle) -> Result<(), String> {
     .focused(true)
     .build()
     .map_err(|e| e.to_string())?;
+
+    force_foreground_window(&win);
 
     Ok(())
 }
@@ -449,6 +464,11 @@ fn power_action(action: String) -> Result<(), String> {
 #[tauri::command]
 fn open_ms_settings(uri: String) {
     win::system::open_ms_settings(&uri);
+}
+
+#[tauri::command]
+fn open_task_manager() {
+    win::system::open_task_manager();
 }
 
 #[tauri::command]
@@ -726,6 +746,7 @@ pub fn run() {
             set_brightness,
             power_action,
             open_ms_settings,
+            open_task_manager,
             toggle_radio,
             get_systray_items,
             click_systray_item,

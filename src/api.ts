@@ -94,6 +94,7 @@ export const api = {
   powerAction: (action: "lock" | "sleep" | "restart" | "shutdown") =>
     invoke<void>("power_action", { action }),
   openMsSettings: (uri: string) => invoke<void>("open_ms_settings", { uri }),
+  openTaskManager: () => invoke<void>("open_task_manager"),
   toggleRadio: (kind: "wifi" | "bluetooth") =>
     invoke<boolean>("toggle_radio", { kind }),
 

@@ -1,6 +1,6 @@
 [package]
 name = "borda"
-version = "0.1.0"
+version = "0.1.1"
 description = "Borda — Substituto compacto, tátil e elástico da barra de tarefas do Windows"
 authors = ["Yan Jucá"]
 edition = "2021"

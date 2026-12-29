@@ -24,11 +24,12 @@ const TRANSITION_BAR_CLOSE = {
 
 interface DockItemProps {
   app: DockAppGroup;
+  index: number;
   edge: Edge;
   scaleMode: PillScale;
   indicatorStyle: string;
   magnification: number;
-  mouseLocalAxis: number | null;
+  mouseRestAxis: number | null;
   isPreviewOpen: boolean;
   suppressTooltip: boolean;
   onClick: () => void;
@@ -45,11 +46,12 @@ interface DockItemProps {
 export const DockItem: React.FC<DockItemProps> = React.memo(
   ({
     app,
+    index,
     edge,
     scaleMode,
     indicatorStyle,
     magnification,
-    mouseLocalAxis,
+    mouseRestAxis,
     isPreviewOpen,
     suppressTooltip,
     onClick,
@@ -62,13 +64,13 @@ export const DockItem: React.FC<DockItemProps> = React.memo(
     onDragEndApp,
     onDropOnApp,
   }) => {
-    const slotRef = useRef<HTMLDivElement | null>(null);
     const btnRef = useRef<HTMLButtonElement | null>(null);
     const [hovered, setHovered] = useState(false);
 
     const isVertical = edge === "left" || edge === "right";
     const baseSize =
       scaleMode === "compact" ? 34 : scaleMode === "comfortable" ? 42 : 38;
+    const restSlot = baseSize + 4;
     const iconSizeClass =
       scaleMode === "compact"
         ? "w-[20px] h-[20px]"
@@ -76,12 +78,12 @@ export const DockItem: React.FC<DockItemProps> = React.memo(
           ? "w-[25px] h-[25px]"
           : "w-[22px] h-[22px]";
 
+    // Pure mathematical resting center by index — NEVER reads live shifting offsetLeft,
+    // completely eliminating magnification feedback jitter ("tremelique")!
     let influence = 0;
-    if (mouseLocalAxis !== null && slotRef.current && magnification > 0.01) {
-      const center = isVertical
-        ? slotRef.current.offsetTop + slotRef.current.offsetHeight / 2
-        : slotRef.current.offsetLeft + slotRef.current.offsetWidth / 2;
-      const dist = Math.abs(mouseLocalAxis - center);
+    if (mouseRestAxis !== null && magnification > 0.01) {
+      const restCenter = (index + 0.5) * restSlot;
+      const dist = Math.abs(mouseRestAxis - restCenter);
       const radius = 92;
       if (dist < radius) {
         influence = Math.cos((dist / radius) * (Math.PI / 2));
@@ -91,7 +93,7 @@ export const DockItem: React.FC<DockItemProps> = React.memo(
     // Whole-bar Notch Pixel magnification with 750ms cubic-bezier(0.02, 0.72, 0.15, 0.99) inertia.
     // 4px resting slot padding replaces flex-gap so closing a window has ZERO unmount step.
     const extraSlot = influence * (15 * magnification);
-    const slotAxisSize = Math.round((baseSize + 4 + extraSlot) * 10) / 10;
+    const slotAxisSize = Math.round((restSlot + extraSlot) * 10) / 10;
     const iconScale = 1 + influence * (0.34 * magnification);
     const iconLift = influence * (3.4 * magnification + 0.4);
     const targetScale = hovered ? Math.max(iconScale, 1.08) : iconScale;
@@ -155,14 +157,13 @@ export const DockItem: React.FC<DockItemProps> = React.memo(
             : "h-[3px] w-[4px]";
     })();
 
-    const slotEase = mouseLocalAxis === null ? CSS_EASE_CLOSE : CSS_EASE_OPEN;
-    const slotDuration = mouseLocalAxis === null ? "620ms" : "750ms";
+    const slotEase = mouseRestAxis === null ? CSS_EASE_CLOSE : CSS_EASE_OPEN;
+    const slotDuration = mouseRestAxis === null ? "620ms" : "750ms";
     const iconEase =
-      mouseLocalAxis === null && !hovered ? CSS_EASE_CLOSE : CSS_EASE_OPEN;
+      mouseRestAxis === null && !hovered ? CSS_EASE_CLOSE : CSS_EASE_OPEN;
 
     return (
       <motion.div
-        ref={slotRef}
         initial={
           isVertical
             ? { opacity: 0, height: 0, scale: 0.7 }
@@ -264,7 +265,7 @@ export const DockItem: React.FC<DockItemProps> = React.memo(
                   ? "bg-amber-500/20 border border-amber-400/40 animate-pulse"
                   : app.isActive
                     ? "bg-white/[0.08]"
-                    : "hover:bg-white/[0.05]"
+                    : "hover:bg-white/[0.08]"
             }`}
           >
             <AnimatePresence>
@@ -281,7 +282,7 @@ export const DockItem: React.FC<DockItemProps> = React.memo(
                     scale: 0.95,
                     transition: { duration: 0.16, ease: EASE_CLOSE },
                   }}
-                  className={`pointer-events-none absolute z-50 whitespace-nowrap px-2.5 py-1 rounded-lg borda-surface text-[11px] font-medium text-zinc-100 ${tooltipPosClass}`}
+                  className={`pointer-events-none absolute z-50 whitespace-nowrap px-2.5 py-1 rounded-lg bg-[#09090b] border border-[#222228] shadow-[0_4px_12px_rgba(0,0,0,0.45)] text-[11px] font-medium text-zinc-100 ${tooltipPosClass}`}
                 >
                   {labelText}
                 </motion.div>

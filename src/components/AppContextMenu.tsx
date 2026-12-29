@@ -1,6 +1,8 @@
 import React from "react";
 import { motion } from "motion/react";
 import {
+  Pulse,
+  GearSix,
   PushPin,
   PushPinSlash,
   Plus,
@@ -35,6 +37,8 @@ interface AppContextMenuProps {
   onLaunchNew: (app: DockAppGroup) => void;
   onCloseAll: (app: DockAppGroup) => void;
   onOpenSettings: () => void;
+  onOpenTaskManager: () => void;
+  onOpenWindowsSettings: () => void;
   onToggleMode: () => void;
   onQuit: () => void;
   onDismiss: () => void;
@@ -50,6 +54,8 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
   onLaunchNew,
   onCloseAll,
   onOpenSettings,
+  onOpenTaskManager,
+  onOpenWindowsSettings,
   onToggleMode,
   onQuit,
   onDismiss,
@@ -58,8 +64,8 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
 
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const menuW = 216;
-  const menuH = 168;
+  const menuW = 224;
+  const menuH = 224;
   const barClearance = isDocked ? 56 : 66;
 
   let posStyle: React.CSSProperties;
@@ -94,7 +100,7 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
         transition: { duration: 0.22, ease: [0.43, 0.1, 0.43, 0.98] },
       }}
       style={posStyle}
-      className="fixed z-50 w-[216px] p-1.5 rounded-2xl borda-surface flex flex-col gap-1"
+      className="fixed z-50 w-[224px] p-1.5 rounded-2xl borda-surface flex flex-col gap-1"
       onContextMenu={(e) => e.preventDefault()}
     >
       {menu.kind === "app" ? (
@@ -179,6 +185,30 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
           >
             <Sliders size={15} className="text-zinc-400" />
             <span>Personalizar Borda</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onOpenTaskManager();
+              onDismiss();
+            }}
+            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
+          >
+            <Pulse size={15} className="text-zinc-400" />
+            <span>Gerenciador de Tarefas</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onOpenWindowsSettings();
+              onDismiss();
+            }}
+            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
+          >
+            <GearSix size={15} className="text-zinc-400" />
+            <span>Configurações do Windows</span>
           </button>
 
           <button

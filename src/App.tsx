@@ -781,13 +781,28 @@ export default function App() {
   const handleAppsMouseMove = (e: React.MouseEvent) => {
     if (!appsRowRef.current) return;
     const rect = appsRowRef.current.getBoundingClientRect();
-    const rawAxis = isVertical ? e.clientY - rect.top : e.clientX - rect.left;
-    targetMouseAxisRef.current = rawAxis;
+    const extent = isVertical ? rect.height : rect.width;
+    const count = dockAppsRef.current.length;
+    if (extent <= 1 || count === 0) return;
+
+    // Map pointer proportionally into resting-slot coordinate space so slot expansion
+    // NEVER feeds back into item centers (zero magnification jitter / "tremelique")!
+    const baseSize =
+      config.pillScale === "compact"
+        ? 34
+        : config.pillScale === "comfortable"
+          ? 42
+          : 38;
+    const restTotal = count * (baseSize + 4);
+    const localPos = isVertical ? e.clientY - rect.top : e.clientX - rect.left;
+    const u = Math.max(0, Math.min(1, localPos / extent));
+    const rawRestAxis = u * restTotal;
+    targetMouseAxisRef.current = rawRestAxis;
 
     // First entry snaps smoothly to pointer; subsequent motion glides with inertial follow-through
     if (smoothMouseAxisRef.current === null) {
-      smoothMouseAxisRef.current = rawAxis;
-      setMouseLocalAxis(rawAxis);
+      smoothMouseAxisRef.current = rawRestAxis;
+      setMouseLocalAxis(rawRestAxis);
       return;
     }
 
@@ -891,27 +906,26 @@ export default function App() {
         {startExtremity}
       </div>
 
-      {/* Apps group — smooth 750ms AnimatePresence growth (0 flex-gap so close has zero step) */}
+      {/* Apps group — overflow-visible so tooltips & lifted icons are never clipped or shadowed */}
       <div
         ref={appsRowRef}
         onMouseMove={handleAppsMouseMove}
         onMouseLeave={handleAppsMouseLeave}
-        className={`relative flex items-center ${
-          isVertical
-            ? "flex-col max-h-[calc(100vh-160px)] overflow-y-auto borda-no-scrollbar"
-            : "flex-row max-w-[calc(100vw-240px)] overflow-x-auto borda-no-scrollbar"
+        className={`relative flex items-center overflow-visible ${
+          isVertical ? "flex-col" : "flex-row"
         }`}
       >
         <AnimatePresence initial={false}>
-          {dockApps.map((app) => (
+          {dockApps.map((app, index) => (
             <DockItem
               key={app.id}
               app={app}
+              index={index}
               edge={config.edge}
               scaleMode={config.pillScale}
               indicatorStyle={config.indicatorStyle}
               magnification={config.magnification}
-              mouseLocalAxis={mouseLocalAxis}
+              mouseRestAxis={mouseLocalAxis}
               isPreviewOpen={hoverWindow?.appId === app.id}
               suppressTooltip={suppressTooltip}
               onClick={() => handleDockAppClick(app)}
@@ -1460,7 +1474,7 @@ export default function App() {
                 barWiderThanPanel ? "z-20" : "z-10"
               } ${dockedPanelAlignClass}`}
             >
-              {/* Concave inverted-radius ears grow out of & retract straight back into the bar border */}
+              {/* Concave inverted-radius ears aligned 0.00px flush with panel & bar border centerlines */}
               {barWiderThanPanel && config.edge === "bottom" && (
                 <>
                   <motion.div
@@ -1476,7 +1490,7 @@ export default function App() {
                       transition: { duration: 0.32, ease: EASE_CLOSE },
                     }}
                     style={{ transformOrigin: "bottom" }}
-                    className="pointer-events-none absolute bottom-[1px] right-[calc(100%-1px)]"
+                    className="pointer-events-none absolute bottom-0 right-full"
                   >
                     <InvertedCorner quadrant="br" />
                   </motion.div>
@@ -1493,7 +1507,7 @@ export default function App() {
                       transition: { duration: 0.32, ease: EASE_CLOSE },
                     }}
                     style={{ transformOrigin: "bottom" }}
-                    className="pointer-events-none absolute bottom-[1px] left-[calc(100%-1px)]"
+                    className="pointer-events-none absolute bottom-0 left-full"
                   >
                     <InvertedCorner quadrant="bl" />
                   </motion.div>
@@ -1514,7 +1528,7 @@ export default function App() {
                       transition: { duration: 0.32, ease: EASE_CLOSE },
                     }}
                     style={{ transformOrigin: "top" }}
-                    className="pointer-events-none absolute top-[1px] right-[calc(100%-1px)]"
+                    className="pointer-events-none absolute top-0 right-full"
                   >
                     <InvertedCorner quadrant="tr" />
                   </motion.div>
@@ -1531,7 +1545,7 @@ export default function App() {
                       transition: { duration: 0.32, ease: EASE_CLOSE },
                     }}
                     style={{ transformOrigin: "top" }}
-                    className="pointer-events-none absolute top-[1px] left-[calc(100%-1px)]"
+                    className="pointer-events-none absolute top-0 left-full"
                   >
                     <InvertedCorner quadrant="tl" />
                   </motion.div>
@@ -1552,7 +1566,7 @@ export default function App() {
                       transition: { duration: 0.32, ease: EASE_CLOSE },
                     }}
                     style={{ transformOrigin: "left" }}
-                    className="pointer-events-none absolute left-[1px] bottom-[calc(100%-1px)]"
+                    className="pointer-events-none absolute left-0 bottom-full"
                   >
                     <InvertedCorner quadrant="bl" />
                   </motion.div>
@@ -1569,7 +1583,7 @@ export default function App() {
                       transition: { duration: 0.32, ease: EASE_CLOSE },
                     }}
                     style={{ transformOrigin: "left" }}
-                    className="pointer-events-none absolute left-[1px] top-[calc(100%-1px)]"
+                    className="pointer-events-none absolute left-0 top-full"
                   >
                     <InvertedCorner quadrant="tl" />
                   </motion.div>
@@ -1590,7 +1604,7 @@ export default function App() {
                       transition: { duration: 0.32, ease: EASE_CLOSE },
                     }}
                     style={{ transformOrigin: "right" }}
-                    className="pointer-events-none absolute right-[1px] bottom-[calc(100%-1px)]"
+                    className="pointer-events-none absolute right-0 bottom-full"
                   >
                     <InvertedCorner quadrant="br" />
                   </motion.div>
@@ -1607,7 +1621,7 @@ export default function App() {
                       transition: { duration: 0.32, ease: EASE_CLOSE },
                     }}
                     style={{ transformOrigin: "right" }}
-                    className="pointer-events-none absolute right-[1px] top-[calc(100%-1px)]"
+                    className="pointer-events-none absolute right-0 top-full"
                   >
                     <InvertedCorner quadrant="tr" />
                   </motion.div>
@@ -1683,11 +1697,11 @@ export default function App() {
             <>
               <InvertedCorner
                 quadrant="tr"
-                className="absolute top-[1px] right-[calc(100%-1px)]"
+                className="absolute top-0 right-full"
               />
               <InvertedCorner
                 quadrant="tl"
-                className="absolute top-[1px] left-[calc(100%-1px)]"
+                className="absolute top-0 left-full"
               />
             </>
           )}
@@ -1695,11 +1709,11 @@ export default function App() {
             <>
               <InvertedCorner
                 quadrant="br"
-                className="absolute bottom-[1px] right-[calc(100%-1px)]"
+                className="absolute bottom-0 right-full"
               />
               <InvertedCorner
                 quadrant="bl"
-                className="absolute bottom-[1px] left-[calc(100%-1px)]"
+                className="absolute bottom-0 left-full"
               />
             </>
           )}
@@ -1707,11 +1721,11 @@ export default function App() {
             <>
               <InvertedCorner
                 quadrant="br"
-                className="absolute right-[1px] bottom-[calc(100%-1px)]"
+                className="absolute right-0 bottom-full"
               />
               <InvertedCorner
                 quadrant="tr"
-                className="absolute right-[1px] top-[calc(100%-1px)]"
+                className="absolute right-0 top-full"
               />
             </>
           )}
@@ -1719,11 +1733,11 @@ export default function App() {
             <>
               <InvertedCorner
                 quadrant="bl"
-                className="absolute left-[1px] bottom-[calc(100%-1px)]"
+                className="absolute left-0 bottom-full"
               />
               <InvertedCorner
                 quadrant="tl"
-                className="absolute left-[1px] top-[calc(100%-1px)]"
+                className="absolute left-0 top-full"
               />
             </>
           )}
@@ -1755,6 +1769,14 @@ export default function App() {
             onOpenSettings={() => {
               setContextMenu(null);
               api.openSettingsWindow().catch(() => {});
+            }}
+            onOpenTaskManager={() => {
+              setContextMenu(null);
+              api.openTaskManager().catch(() => {});
+            }}
+            onOpenWindowsSettings={() => {
+              setContextMenu(null);
+              api.openMsSettings("ms-settings:").catch(() => {});
             }}
             onToggleMode={() =>
               handleUpdateConfig({ mode: isDocked ? "pill" : "docked" })

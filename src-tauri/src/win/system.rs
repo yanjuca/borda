@@ -601,6 +601,21 @@ pub fn open_ms_settings(uri: &str) {
     }
 }
 
+pub fn open_task_manager() {
+    let op = wide_null("open");
+    let target = wide_null("taskmgr.exe");
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 pub fn power_action(action: &str) -> Result<(), String> {
     match action {
         "lock" => {

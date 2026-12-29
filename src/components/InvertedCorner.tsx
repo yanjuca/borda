@@ -39,14 +39,14 @@ export const InvertedCorner: React.FC<InvertedCornerProps> = ({
       style={{ transform }}
       className={`pointer-events-none block shrink-0 overflow-visible ${className}`}
     >
-      {/* Solid surface fill (slightly overdrawn 0.5px on straight legs to guarantee zero hairline seams) */}
+      {/* Solid OLED fill overlapping 1px into both panel and bar borders to guarantee 0 hairline seams at any DPI */}
       <path
-        d="M 16.5 -0.5 L 16.5 16.5 L -0.5 16.5 L 0 16 A 16 16 0 0 0 16 0 Z"
+        d="M 17 0 L 17 17 L 0 17 L 0 15.5 A 15.5 15.5 0 0 0 15.5 0 Z"
         fill="rgba(var(--borda-surface-rgb), var(--borda-surface-opacity))"
       />
-      {/* Crisp dark border arc joining the vertical panel border and horizontal bar border */}
+      {/* Exact 0.5px-centered 1px arc joining panel border centerline (x=15.5) to bar border centerline (y=15.5) */}
       <path
-        d="M 16 0 A 16 16 0 0 1 0 16"
+        d="M 15.5 0 A 15.5 15.5 0 0 1 0 15.5"
         fill="none"
         stroke="var(--borda-border)"
         strokeWidth="1"
