@@ -25,6 +25,7 @@
         "shadow": false,
         "focus": false,
         "focusable": false,
+        "dragDropEnabled": false,
         "visible": true
       }
     ],

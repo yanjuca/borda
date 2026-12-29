@@ -36,6 +36,7 @@ interface DockItemProps {
   onContextMenu: (e: React.MouseEvent) => void;
   onHoverEnter: (app: DockAppGroup, el: HTMLButtonElement) => void;
   onHoverLeave: (app: DockAppGroup) => void;
+  acceptDrop: boolean;
   onDragStartApp?: (id: string) => void;
   onDragEndApp?: () => void;
   onDropOnApp?: (targetId: string) => void;
@@ -56,6 +57,7 @@ export const DockItem: React.FC<DockItemProps> = React.memo(
     onContextMenu,
     onHoverEnter,
     onHoverLeave,
+    acceptDrop,
     onDragStartApp,
     onDragEndApp,
     onDropOnApp,
@@ -200,6 +202,16 @@ export const DockItem: React.FC<DockItemProps> = React.memo(
       >
         {/* Inner inertial magnification slot: opens with EASE_BORDA (750ms), relaxes with EASE_CLOSE */}
         <div
+          onDragOver={(e) => {
+            if (acceptDrop) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "move";
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            if (acceptDrop) onDropOnApp?.(app.id);
+          }}
           style={{
             width: isVertical ? baseSize : slotAxisSize,
             height: isVertical ? slotAxisSize : baseSize,
@@ -210,27 +222,14 @@ export const DockItem: React.FC<DockItemProps> = React.memo(
           <button
             ref={btnRef}
             type="button"
-            draggable={app.isPinned}
+            draggable
             onDragStart={(e) => {
-              if (app.isPinned) {
-                e.dataTransfer.setData("text/plain", app.id);
-                e.dataTransfer.effectAllowed = "move";
-                onDragStartApp?.(app.id);
-              }
+              e.dataTransfer.setData("text/plain", app.id);
+              e.dataTransfer.effectAllowed = "move";
+              setHovered(false);
+              onDragStartApp?.(app.id);
             }}
             onDragEnd={() => onDragEndApp?.()}
-            onDragOver={(e) => {
-              if (app.isPinned) {
-                e.preventDefault();
-                e.dataTransfer.dropEffect = "move";
-              }
-            }}
-            onDrop={(e) => {
-              if (app.isPinned) {
-                e.preventDefault();
-                onDropOnApp?.(app.id);
-              }
-            }}
             onMouseEnter={() => {
               setHovered(true);
               if (btnRef.current) {
