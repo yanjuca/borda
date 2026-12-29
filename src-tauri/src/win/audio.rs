@@ -14,7 +14,8 @@ use windows::Win32::Media::Audio::{
     ERole,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    STGM_READ,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,7 +88,7 @@ fn friendly_name_from_exe(exe_path: &str, fallback: &str) -> String {
 
 pub fn get_audio_state() -> Result<AudioState, String> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
 
@@ -199,7 +200,7 @@ pub fn get_audio_state() -> Result<AudioState, String> {
 pub fn set_master_volume(volume: f32) -> Result<(), String> {
     let clamped = volume.clamp(0.0, 1.0);
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
         let dev = enumerator
@@ -219,7 +220,7 @@ pub fn set_master_volume(volume: f32) -> Result<(), String> {
 
 pub fn set_master_mute(muted: bool) -> Result<(), String> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
         let dev = enumerator
@@ -237,7 +238,7 @@ pub fn set_master_mute(muted: bool) -> Result<(), String> {
 pub fn set_app_volume(target_pid: u32, volume: f32) -> Result<(), String> {
     let clamped = volume.clamp(0.0, 1.0);
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
         let dev = enumerator
@@ -267,7 +268,7 @@ pub fn set_app_volume(target_pid: u32, volume: f32) -> Result<(), String> {
 
 pub fn set_app_mute(target_pid: u32, muted: bool) -> Result<(), String> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
         let dev = enumerator
@@ -322,7 +323,7 @@ pub fn set_default_audio_device(device_id: &str) -> Result<(), String> {
         .collect();
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let mut raw_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
 
         let hr = windows::Win32::System::Com::CoCreateInstance::<_, windows::core::IUnknown>(

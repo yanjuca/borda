@@ -8,8 +8,8 @@ use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, MAX_PATH, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-    STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -406,46 +406,54 @@ pub fn launch_app(exe_path: &str, args: Option<&str>) -> Result<(), String> {
 
 pub fn resolve_shortcut(lnk_path: &Path) -> Option<(String, Option<String>)> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let persist: IPersistFile = link.cast().ok()?;
+        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> Option<(String, Option<String>)> {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let persist: IPersistFile = link.cast().ok()?;
 
-        let wide_lnk: Vec<u16> = lnk_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).ok()?;
+            let wide_lnk: Vec<u16> = lnk_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).ok()?;
 
-        let mut target_buf = [0u16; MAX_PATH as usize];
-        link.GetPath(&mut target_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-            .ok()?;
-        let target_len = target_buf
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(target_buf.len());
-        let target = String::from_utf16_lossy(&target_buf[..target_len]);
-
-        let mut args_buf = [0u16; 1024];
-        let args = if link.GetArguments(&mut args_buf).is_ok() {
-            let len = args_buf
+            let mut target_buf = [0u16; MAX_PATH as usize];
+            link.GetPath(&mut target_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+                .ok()?;
+            let target_len = target_buf
                 .iter()
                 .position(|&c| c == 0)
-                .unwrap_or(args_buf.len());
-            let s = String::from_utf16_lossy(&args_buf[..len]);
-            if s.trim().is_empty() {
+                .unwrap_or(target_buf.len());
+            let target = String::from_utf16_lossy(&target_buf[..target_len]);
+
+            let mut args_buf = [0u16; 1024];
+            let args = if link.GetArguments(&mut args_buf).is_ok() {
+                let len = args_buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(args_buf.len());
+                let s = String::from_utf16_lossy(&args_buf[..len]);
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            } else {
+                None
+            };
+
+            if target.is_empty() {
                 None
             } else {
-                Some(s)
+                Some((target, args))
             }
-        } else {
-            None
-        };
+        })();
 
-        if target.is_empty() {
-            None
-        } else {
-            Some((target, args))
+        if com_init.is_ok() {
+            CoUninitialize();
         }
+        result
     }
 }
