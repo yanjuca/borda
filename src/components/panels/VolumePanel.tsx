@@ -16,6 +16,7 @@ interface VolumePanelProps {
   onAppVolume: (pid: number, vol: number) => void;
   onAppMute: (pid: number, muted: boolean) => void;
   onSelectDevice: (deviceId: string) => void;
+  onDraggingChange: (dragging: boolean) => void;
 }
 
 export const VolumePanel: React.FC<VolumePanelProps> = ({
@@ -25,11 +26,21 @@ export const VolumePanel: React.FC<VolumePanelProps> = ({
   onAppVolume,
   onAppMute,
   onSelectDevice,
+  onDraggingChange,
 }) => {
   if (!audio) {
     return (
       <div className="w-[310px] p-3 text-[12px] text-zinc-400">
         Carregando áudio...
+      </div>
+    );
+  }
+
+  if (audio.devices.length === 0) {
+    return (
+      <div className="w-[310px] p-4 flex items-center gap-2.5 text-[12px] text-zinc-400">
+        <VolumeX className="w-4 h-4 text-zinc-500 shrink-0" />
+        <span>Nenhum dispositivo de saída de áudio conectado.</span>
       </div>
     );
   }
@@ -43,7 +54,7 @@ export const VolumePanel: React.FC<VolumePanelProps> = ({
         : Volume2;
 
   return (
-    <div className="w-[320px] p-3 flex flex-col gap-3">
+    <div className="w-[320px] max-h-[375px] overflow-y-auto borda-scroll p-3 flex flex-col gap-3">
       {/* Master volume */}
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between">
@@ -59,7 +70,7 @@ export const VolumePanel: React.FC<VolumePanelProps> = ({
           <button
             type="button"
             onClick={() => onMasterMute(!audio.masterMuted)}
-            title={audio.masterMuted ? "Desmutar" : "Mutar"}
+            aria-label={audio.masterMuted ? "Desmutar" : "Mutar"}
             className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
               audio.masterMuted
                 ? "bg-red-500/20 text-red-300 hover:bg-red-500/30"
@@ -74,6 +85,9 @@ export const VolumePanel: React.FC<VolumePanelProps> = ({
             min={0}
             max={100}
             value={audio.masterMuted ? 0 : masterPct}
+            onPointerDown={() => onDraggingChange(true)}
+            onPointerUp={() => onDraggingChange(false)}
+            onPointerCancel={() => onDraggingChange(false)}
             onChange={(e) => onMasterVolume(Number(e.target.value) / 100)}
             className="borda-slider flex-1"
           />
@@ -81,33 +95,31 @@ export const VolumePanel: React.FC<VolumePanelProps> = ({
       </div>
 
       {/* Output devices */}
-      {audio.devices.length > 0 && (
-        <div className="flex flex-col gap-1.5 pt-2 border-t border-white/[0.08]">
-          <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-            <Headphones className="w-3 h-3" />
-            <span>Saída de Áudio</span>
-          </div>
-          <div className="flex flex-col gap-0.5 max-h-[112px] overflow-y-auto borda-scroll">
-            {audio.devices.map((dev) => (
-              <button
-                key={dev.id}
-                type="button"
-                onClick={() => onSelectDevice(dev.id)}
-                className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left text-[12px] transition-colors cursor-pointer ${
-                  dev.isDefault
-                    ? "bg-white/[0.12] text-white font-medium"
-                    : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
-                }`}
-              >
-                <span className="truncate">{dev.name}</span>
-                {dev.isDefault && (
-                  <Check className="w-3.5 h-3.5 text-white shrink-0" />
-                )}
-              </button>
-            ))}
-          </div>
+      <div className="flex flex-col gap-1.5 pt-2 border-t border-white/[0.08]">
+        <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+          <Headphones className="w-3 h-3" />
+          <span>Saída de Áudio</span>
         </div>
-      )}
+        <div className="flex flex-col gap-0.5 max-h-[108px] overflow-y-auto borda-scroll">
+          {audio.devices.map((dev) => (
+            <button
+              key={dev.id}
+              type="button"
+              onClick={() => onSelectDevice(dev.id)}
+              className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left text-[12px] transition-colors cursor-pointer ${
+                dev.isDefault
+                  ? "bg-white/[0.12] text-white font-medium"
+                  : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
+              }`}
+            >
+              <span className="truncate">{dev.name}</span>
+              {dev.isDefault && (
+                <Check className="w-3.5 h-3.5 text-white shrink-0" />
+              )}
+            </button>
+          ))}
+        </div>
+      </div>
 
       {/* Per-app audio mixer */}
       {audio.sessions.length > 0 && (
@@ -115,7 +127,7 @@ export const VolumePanel: React.FC<VolumePanelProps> = ({
           <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
             Mixer por Aplicativo
           </span>
-          <div className="flex flex-col gap-2 max-h-[140px] overflow-y-auto borda-scroll pr-0.5">
+          <div className="flex flex-col gap-2 max-h-[124px] overflow-y-auto borda-scroll pr-0.5">
             {audio.sessions.map((s) => {
               const pct = Math.round(s.volume * 100);
               return (
@@ -161,6 +173,9 @@ export const VolumePanel: React.FC<VolumePanelProps> = ({
                       min={0}
                       max={100}
                       value={s.muted ? 0 : pct}
+                      onPointerDown={() => onDraggingChange(true)}
+                      onPointerUp={() => onDraggingChange(false)}
+                      onPointerCancel={() => onDraggingChange(false)}
                       onChange={(e) =>
                         onAppVolume(s.pid, Number(e.target.value) / 100)
                       }

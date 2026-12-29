@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -38,7 +39,7 @@ pub struct PinnedApp {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct BordaConfig {
     pub edge: Edge,
     pub mode: BarMode,
@@ -72,17 +73,26 @@ pub fn config_path() -> PathBuf {
     base.join("Borda").join("config.json")
 }
 
+fn dedupe_pins(pins: &mut Vec<PinnedApp>) {
+    let mut seen = HashSet::new();
+    pins.retain(|p| seen.insert(p.id.to_lowercase()));
+}
+
+pub fn hydrate_pin_icons(cfg: &mut BordaConfig) {
+    dedupe_pins(&mut cfg.pinned_apps);
+    for pin in &mut cfg.pinned_apps {
+        if pin.icon_data_url.is_none() {
+            pin.icon_data_url = crate::win::icons::get_icon_for_path(&pin.exe_path);
+        }
+    }
+}
+
 pub fn load_or_create_config() -> BordaConfig {
     let path = config_path();
     if path.exists() {
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<BordaConfig>(&raw) {
-                // Hydrate icons for pinned apps
-                for pin in &mut cfg.pinned_apps {
-                    if pin.icon_data_url.is_none() {
-                        pin.icon_data_url = crate::win::icons::get_icon_for_path(&pin.exe_path);
-                    }
-                }
+                hydrate_pin_icons(&mut cfg);
                 return cfg;
             }
         }
@@ -99,19 +109,23 @@ pub fn save_config(cfg: &BordaConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    // Strip icon data URLs before persisting to keep config.json super clean and small
     let mut to_save = cfg.clone();
+    dedupe_pins(&mut to_save.pinned_apps);
     for pin in &mut to_save.pinned_apps {
         pin.icon_data_url = None;
     }
     let json = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| e.to_string())?;
+
+    // Atomic write via temp file + rename so interrupted writes never corrupt config.json
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 fn seed_pinned_apps_from_windows() -> Vec<PinnedApp> {
     let mut pins = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
 
     if let Some(roaming) = dirs::config_dir() {
         let taskbar_pins_dir = roaming

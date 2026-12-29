@@ -14,6 +14,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { api } from "./api";
+import { ClockButton } from "./components/ClockButton";
 import { DockItem } from "./components/DockItem";
 import {
   AppContextMenu,
@@ -51,21 +52,21 @@ const DEFAULT_CONFIG: BordaConfig = {
 
 const SPRING_ELASTIC = {
   type: "spring" as const,
-  stiffness: 470,
-  damping: 34,
+  stiffness: 460,
+  damping: 35,
   mass: 0.72,
 };
 
 function getHiddenOffset(edge: Edge) {
   switch (edge) {
     case "bottom":
-      return { x: 0, y: 90 };
+      return { x: 0, y: 92 };
     case "top":
-      return { x: 0, y: -90 };
+      return { x: 0, y: -92 };
     case "left":
-      return { x: -90, y: 0 };
+      return { x: -92, y: 0 };
     case "right":
-      return { x: 90, y: 0 };
+      return { x: 92, y: 0 };
   }
 }
 
@@ -77,6 +78,7 @@ export default function App() {
     hasMaximized: false,
     foregroundHwnd: 0,
   });
+  const [unpinnedOrder, setUnpinnedOrder] = useState<string[]>([]);
   const [visible, setVisible] = useState(true);
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
@@ -84,22 +86,44 @@ export default function App() {
   const [audio, setAudio] = useState<AudioState | null>(null);
   const [network, setNetwork] = useState<NetworkState | null>(null);
   const [trayItems, setTrayItems] = useState<TrayItem[]>([]);
-  const [now, setNow] = useState(() => new Date());
+  const [calendarNow, setCalendarNow] = useState(() => new Date());
 
-  const [mouseAxisPos, setMouseAxisPos] = useState<number | null>(null);
+  const [mouseLocalAxis, setMouseLocalAxis] = useState<number | null>(null);
   const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
 
+  // Refs for race-free rect reporting, slider throttling, and debounced config writes
   const islandRef = useRef<HTMLDivElement | null>(null);
   const dockedPopoverRef = useRef<HTMLDivElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const appsRowRef = useRef<HTMLDivElement | null>(null);
+
+  const activePanelRef = useRef<ActivePanel>(null);
+  const contextMenuStateRef = useRef<ContextMenuState>(null);
+  const visibleRef = useRef<boolean>(true);
+  const isDraggingAudioRef = useRef<boolean>(false);
+  const configSaveTimerRef = useRef<number | null>(null);
+  const volumeThrottleRef = useRef<number>(0);
+
+  activePanelRef.current = activePanel;
+  contextMenuStateRef.current = contextMenu;
+  visibleRef.current = visible;
 
   const isVertical = config.edge === "left" || config.edge === "right";
   const isDocked = config.mode === "docked";
 
-  // ── Initial load & Tauri event subscriptions ───────────────────────────────
+  // ── Initial load & StrictMode-safe Tauri event subscriptions ───────────────
   useEffect(() => {
     let mounted = true;
     const unlisteners: (() => void)[] = [];
+
+    const register = async (promise: Promise<() => void>) => {
+      const unlisten = await promise;
+      if (!mounted) {
+        unlisten();
+      } else {
+        unlisteners.push(unlisten);
+      }
+    };
 
     (async () => {
       try {
@@ -120,38 +144,94 @@ export default function App() {
         console.error("Erro ao inicializar Borda:", err);
       }
 
-      const u1 = await api.onWindows((snap) => mounted && setSnapshot(snap));
-      const u2 = await api.onVisibility((vis) => {
-        if (!mounted) return;
-        setVisible(vis.visible);
-        if (!vis.visible) {
-          setActivePanel(null);
-          setContextMenu(null);
-        }
-      });
-      const u3 = await api.onConfig((cfg) => mounted && setConfig(cfg));
-      unlisteners.push(u1, u2, u3);
+      await Promise.all([
+        register(api.onWindows((snap) => mounted && setSnapshot(snap))),
+        register(
+          api.onVisibility((vis) => {
+            if (!mounted) return;
+            setVisible(vis.visible);
+            if (!vis.visible) {
+              setActivePanel(null);
+              setContextMenu(null);
+            }
+          }),
+        ),
+        register(
+          api.onConfig((cfg) => {
+            if (!mounted) return;
+            // Don't clobber local slider drag while a debounced config write is pending
+            if (configSaveTimerRef.current === null) {
+              setConfig(cfg);
+            }
+          }),
+        ),
+        register(
+          api.onDismiss(() => {
+            if (!mounted) return;
+            setActivePanel(null);
+            setContextMenu(null);
+          }),
+        ),
+      ]);
     })();
 
     return () => {
       mounted = false;
       unlisteners.forEach((u) => u());
+      if (configSaveTimerRef.current !== null) {
+        window.clearTimeout(configSaveTimerRef.current);
+      }
     };
   }, []);
 
-  // ── Clock tick ─────────────────────────────────────────────────────────────
+  // Keep unpinned app insertion order in React state (StrictMode-pure, NEVER reorders on click)
   useEffect(() => {
-    const id = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
+    const pinnedSet = new Set(config.pinnedApps.map((p) => p.id.toLowerCase()));
+    const openUnpinned = new Set<string>();
+    for (const w of snapshot.windows) {
+      const id = w.appId.toLowerCase();
+      if (!pinnedSet.has(id)) {
+        openUnpinned.add(id);
+      }
+    }
 
-  // ── Periodic system status refresh (audio/network/tray) ────────────────────
+    setUnpinnedOrder((prev) => {
+      const next = prev.filter((id) => openUnpinned.has(id));
+      const nextSet = new Set(next);
+      for (const id of openUnpinned) {
+        if (!nextSet.has(id)) {
+          next.push(id);
+        }
+      }
+      if (
+        next.length === prev.length &&
+        next.every((id, i) => id === prev[i])
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [config.pinnedApps, snapshot.windows]);
+
+  // Only tick calendar clock when the calendar panel is open
   useEffect(() => {
-    const refreshAudio = () =>
+    if (activePanel?.type !== "calendar") return;
+    setCalendarNow(new Date());
+    const id = window.setInterval(() => setCalendarNow(new Date()), 1000);
+    return () => window.clearInterval(id);
+  }, [activePanel?.type]);
+
+  // ── Non-overlapping system polling (never double-polls or clobbers slider drag) ─
+  useEffect(() => {
+    const refreshAudio = () => {
+      if (isDraggingAudioRef.current) return;
       api
         .getAudioState()
-        .then(setAudio)
+        .then((st) => {
+          if (!isDraggingAudioRef.current) setAudio(st);
+        })
         .catch(() => {});
+    };
     const refreshNetwork = () =>
       api
         .getNetworkState()
@@ -163,72 +243,80 @@ export default function App() {
         .then(setTrayItems)
         .catch(() => {});
 
-    // Faster poll while the corresponding panel is open
-    const fastId = window.setInterval(() => {
-      if (activePanel?.type === "volume") refreshAudio();
-      if (activePanel?.type === "network") refreshNetwork();
-      if (activePanel?.type === "tray") refreshTray();
-    }, 1200);
+    if (activePanel?.type === "volume") refreshAudio();
+    if (activePanel?.type === "network") refreshNetwork();
+    if (activePanel?.type === "tray") refreshTray();
 
-    // Light background poll when collapsed
+    const activePanelType = activePanel?.type;
+    const fastId =
+      activePanelType === "volume" ||
+      activePanelType === "network" ||
+      activePanelType === "tray"
+        ? window.setInterval(() => {
+            if (activePanelType === "volume") refreshAudio();
+            if (activePanelType === "network") refreshNetwork();
+            if (activePanelType === "tray") refreshTray();
+          }, 1200)
+        : null;
+
     const slowId = window.setInterval(() => {
-      refreshAudio();
-      refreshNetwork();
-    }, 4000);
+      if (activePanelType !== "volume") refreshAudio();
+      if (activePanelType !== "network") refreshNetwork();
+    }, 5000);
 
     return () => {
-      window.clearInterval(fastId);
+      if (fastId !== null) window.clearInterval(fastId);
       window.clearInterval(slowId);
     };
   }, [activePanel?.type]);
 
-  // Immediate refresh when opening a system panel
-  useEffect(() => {
-    if (activePanel?.type === "volume") {
-      api.getAudioState().then(setAudio).catch(() => {});
-    } else if (activePanel?.type === "network") {
-      api.getNetworkState().then(setNetwork).catch(() => {});
-    } else if (activePanel?.type === "tray") {
-      api.getSystrayItems().then(setTrayItems).catch(() => {});
-    }
-  }, [activePanel?.type]);
-
-  // Notify Rust hit-tester when any panel/menu is open (prevents Intellihide from closing while interacting)
-  useEffect(() => {
-    const open = activePanel !== null || contextMenu !== null;
-    api.setPanelOpen(open).catch(() => {});
-  }, [activePanel, contextMenu]);
-
-  // ── Interactive rects sync for pixel-accurate click-through ────────────────
+  // ── Pixel-accurate interactive rect sync (zero ghost dead zones!) ──────────
   const syncRects = useCallback(() => {
+    if (!visibleRef.current) return;
     const rects: RectF[] = [];
     const pushEl = (el: HTMLElement | null) => {
       if (!el) return;
       const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) {
+      if (r.width > 1 && r.height > 1) {
         rects.push({ x: r.left, y: r.top, width: r.width, height: r.height });
       }
     };
+
     pushEl(islandRef.current);
-    pushEl(dockedPopoverRef.current);
-    pushEl(contextMenuRef.current);
-    api.reportInteractiveRects(rects).catch(() => {});
+    // Only include popover/context-menu rects when their state is actually OPEN
+    // (prevents stale exiting AnimatePresence rects from leaving dead zones!)
+    if (activePanelRef.current !== null) {
+      pushEl(dockedPopoverRef.current);
+    }
+    if (contextMenuStateRef.current !== null) {
+      pushEl(contextMenuRef.current);
+    }
+
+    const hasOpen =
+      activePanelRef.current !== null || contextMenuStateRef.current !== null;
+    if (rects.length > 0) {
+      api.reportInteractiveRects(rects, hasOpen).catch(() => {});
+    }
   }, []);
 
   useEffect(() => {
+    if (!visible) return;
     const ro = new ResizeObserver(() => syncRects());
     if (islandRef.current) ro.observe(islandRef.current);
-    if (dockedPopoverRef.current) ro.observe(dockedPopoverRef.current);
-    if (contextMenuRef.current) ro.observe(contextMenuRef.current);
+    if (activePanel && dockedPopoverRef.current) {
+      ro.observe(dockedPopoverRef.current);
+    }
+    if (contextMenu && contextMenuRef.current) {
+      ro.observe(contextMenuRef.current);
+    }
 
     syncRects();
-    // Burst sync during spring morph transitions (~450ms)
-    let frames = 0;
+    // Time-based RAF pump (~520ms) so high-refresh monitors (144Hz/240Hz) never stop mid-spring
+    const start = performance.now();
     let rafId = 0;
     const pump = () => {
       syncRects();
-      frames += 1;
-      if (frames < 30) {
+      if (performance.now() - start < 520) {
         rafId = requestAnimationFrame(pump);
       }
     };
@@ -238,27 +326,27 @@ export default function App() {
       ro.disconnect();
       cancelAnimationFrame(rafId);
     };
-  }, [syncRects, config, activePanel, contextMenu, visible, snapshot.windows.length]);
+  }, [
+    syncRects,
+    visible,
+    config.edge,
+    config.mode,
+    config.pillScale,
+    config.pinnedApps.length,
+    activePanel,
+    contextMenu,
+    snapshot.windows.length,
+  ]);
 
-  // Close panels on Escape
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setActivePanel(null);
-        setContextMenu(null);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-
-  // ── Group pinned apps + running windows into unified dock items ────────────
+  // ── Pure grouping of pinned apps + open windows ────────────────────────────
   const dockApps = useMemo<DockAppGroup[]>(() => {
     const map = new Map<string, DockAppGroup>();
-    const order: string[] = [];
+    const pinnedOrder: string[] = [];
 
     for (const pin of config.pinnedApps) {
       const id = pin.id.toLowerCase();
+      if (map.has(id)) continue;
+      pinnedOrder.push(id);
       map.set(id, {
         id,
         name: pin.name,
@@ -270,7 +358,6 @@ export default function App() {
         isActive: false,
         isOpen: false,
       });
-      order.push(id);
     }
 
     for (const win of snapshot.windows) {
@@ -295,14 +382,37 @@ export default function App() {
           isActive: win.isActive,
           isOpen: true,
         });
-        order.push(id);
       }
     }
 
-    return order.map((id) => map.get(id)!);
-  }, [config.pinnedApps, snapshot.windows]);
+    const ordered: DockAppGroup[] = [];
+    const emitted = new Set<string>();
+    for (const id of pinnedOrder) {
+      const g = map.get(id);
+      if (g) {
+        ordered.push(g);
+        emitted.add(id);
+      }
+    }
+    for (const id of unpinnedOrder) {
+      if (!emitted.has(id)) {
+        const g = map.get(id);
+        if (g) {
+          ordered.push(g);
+          emitted.add(id);
+        }
+      }
+    }
+    // Include any brand-new unpinned app on the very first render before effect commits
+    for (const [id, g] of map.entries()) {
+      if (!emitted.has(id)) {
+        ordered.push(g);
+      }
+    }
 
-  // If the multi-window panel's app closed or dropped to <= 1 window, close panel automatically
+    return ordered;
+  }, [config.pinnedApps, snapshot.windows, unpinnedOrder]);
+
   const activeWindowsApp = useMemo(() => {
     if (activePanel?.type !== "windows") return null;
     return dockApps.find((a) => a.id === activePanel.appId) ?? null;
@@ -318,7 +428,7 @@ export default function App() {
   }, [activePanel, activeWindowsApp]);
 
   // ── Actions ────────────────────────────────────────────────────────────────
-  const togglePanel = (next: ActivePanel) => {
+  const togglePanel = useCallback((next: ActivePanel) => {
     setContextMenu(null);
     setActivePanel((cur) => {
       if (!next || !cur) return next;
@@ -328,60 +438,97 @@ export default function App() {
       }
       return null;
     });
-  };
+  }, []);
 
-  const handleDockAppClick = (app: DockAppGroup) => {
-    setContextMenu(null);
-    if (app.windows.length === 0) {
-      api.launchApp(app.exePath, app.args).catch(() => {});
-      setActivePanel(null);
-    } else if (app.windows.length === 1) {
-      api.focusOrToggleWindow(app.windows[0].hwnd, true).catch(() => {});
-      setActivePanel(null);
+  const handleDockAppClick = useCallback(
+    (app: DockAppGroup) => {
+      setContextMenu(null);
+      if (app.windows.length === 0) {
+        api.launchApp(app.exePath, app.args).catch(() => {});
+        setActivePanel(null);
+      } else if (app.windows.length === 1) {
+        api.focusOrToggleWindow(app.windows[0].hwnd, true).catch(() => {});
+        setActivePanel(null);
+      } else {
+        togglePanel({ type: "windows", appId: app.id });
+      }
+    },
+    [togglePanel],
+  );
+
+  const handleUpdateConfig = useCallback((patch: Partial<BordaConfig>) => {
+    const isMagnificationOnly =
+      Object.keys(patch).length === 1 && "magnification" in patch;
+
+    setConfig((prev) => {
+      const next = { ...prev, ...patch };
+      if (configSaveTimerRef.current !== null) {
+        window.clearTimeout(configSaveTimerRef.current);
+        configSaveTimerRef.current = null;
+      }
+      if (isMagnificationOnly) {
+        // Debounce magnification slider persistence so dragging never spams disk writes
+        configSaveTimerRef.current = window.setTimeout(() => {
+          configSaveTimerRef.current = null;
+          api.updateConfig(next).catch(() => {});
+        }, 160);
+      } else {
+        api
+          .updateConfig(next)
+          .then((saved) => setConfig(saved))
+          .catch((err) => console.error("Erro ao atualizar config:", err));
+      }
+      return next;
+    });
+  }, []);
+
+  const handleDropPinned = useCallback(
+    (targetId: string) => {
+      if (!draggingPinId || draggingPinId === targetId) return;
+      const ids = config.pinnedApps.map((p) => p.id.toLowerCase());
+      const fromIdx = ids.indexOf(draggingPinId.toLowerCase());
+      const toIdx = ids.indexOf(targetId.toLowerCase());
+      if (fromIdx === -1 || toIdx === -1) return;
+      const reordered = [...ids];
+      const [moved] = reordered.splice(fromIdx, 1);
+      reordered.splice(toIdx, 0, moved);
+      setDraggingPinId(null);
+      api.reorderPinnedApps(reordered).then(setConfig).catch(() => {});
+    },
+    [draggingPinId, config.pinnedApps],
+  );
+
+  const throttledMasterVolume = useCallback((vol: number) => {
+    setAudio((prev) =>
+      prev ? { ...prev, masterVolume: vol, masterMuted: false } : prev,
+    );
+    const now = performance.now();
+    if (now - volumeThrottleRef.current >= 25) {
+      volumeThrottleRef.current = now;
+      api.setMasterVolume(vol).catch(() => {});
     } else {
-      togglePanel({ type: "windows", appId: app.id });
+      window.setTimeout(() => api.setMasterVolume(vol).catch(() => {}), 30);
     }
-  };
-
-  const handleUpdateConfig = async (patch: Partial<BordaConfig>) => {
-    const next = { ...config, ...patch };
-    setConfig(next);
-    try {
-      const saved = await api.updateConfig(next);
-      setConfig(saved);
-    } catch (err) {
-      console.error("Erro ao atualizar config:", err);
-    }
-  };
-
-  const handleDropPinned = (targetId: string) => {
-    if (!draggingPinId || draggingPinId === targetId) return;
-    const ids = config.pinnedApps.map((p) => p.id.toLowerCase());
-    const fromIdx = ids.indexOf(draggingPinId.toLowerCase());
-    const toIdx = ids.indexOf(targetId.toLowerCase());
-    if (fromIdx === -1 || toIdx === -1) return;
-    const reordered = [...ids];
-    const [moved] = reordered.splice(fromIdx, 1);
-    reordered.splice(toIdx, 0, moved);
-    setDraggingPinId(null);
-    api.reorderPinnedApps(reordered).then(setConfig).catch(() => {});
-  };
+  }, []);
 
   const handleVolumeWheel = (e: React.WheelEvent) => {
-    if (!audio) return;
+    if (!audio || audio.devices.length === 0) return;
     e.preventDefault();
     const delta = e.deltaY < 0 ? 0.04 : -0.04;
     const next = Math.max(0, Math.min(1, audio.masterVolume + delta));
-    setAudio((prev) =>
-      prev ? { ...prev, masterVolume: next, masterMuted: false } : prev,
-    );
-    api.setMasterVolume(next).catch(() => {});
+    throttledMasterVolume(next);
   };
 
-  // ── Icons & Clock formatting ───────────────────────────────────────────────
+  const handleAppsMouseMove = (e: React.MouseEvent) => {
+    if (!appsRowRef.current) return;
+    const rect = appsRowRef.current.getBoundingClientRect();
+    setMouseLocalAxis(isVertical ? e.clientY - rect.top : e.clientX - rect.left);
+  };
+
+  // ── Icons ──────────────────────────────────────────────────────────────────
   const volPct = audio ? Math.round(audio.masterVolume * 100) : 50;
   const VolumeIcon =
-    audio?.masterMuted || volPct === 0
+    !audio || audio.devices.length === 0 || audio.masterMuted || volPct === 0
       ? VolumeX
       : volPct < 50
         ? Volume1
@@ -411,10 +558,10 @@ export default function App() {
             ? ChevronLeft
             : ChevronUp;
 
-  const hoursStr = now.getHours().toString().padStart(2, "0");
-  const minsStr = now.getMinutes().toString().padStart(2, "0");
+  const hasAnyPanelOpen = activePanel !== null || contextMenu !== null;
+  const needsAppsOverflow = dockApps.length > 14;
 
-  // ── Render expanded panel content ──────────────────────────────────────────
+  // ── Expanded panel renderer ────────────────────────────────────────────────
   const renderPanelContent = () => {
     if (!activePanel) return null;
     switch (activePanel.type) {
@@ -442,12 +589,7 @@ export default function App() {
         return (
           <VolumePanel
             audio={audio}
-            onMasterVolume={(vol) => {
-              setAudio((prev) =>
-                prev ? { ...prev, masterVolume: vol, masterMuted: false } : prev,
-              );
-              api.setMasterVolume(vol).catch(() => {});
-            }}
+            onMasterVolume={throttledMasterVolume}
             onMasterMute={(muted) => {
               setAudio((prev) =>
                 prev ? { ...prev, masterMuted: muted } : prev,
@@ -486,6 +628,9 @@ export default function App() {
                 .then(() => api.getAudioState().then(setAudio))
                 .catch(() => {});
             }}
+            onDraggingChange={(dragging) => {
+              isDraggingAudioRef.current = dragging;
+            }}
           />
         );
       case "network":
@@ -499,7 +644,7 @@ export default function App() {
           />
         );
       case "calendar":
-        return <CalendarPanel now={now} />;
+        return <CalendarPanel now={calendarNow} />;
       case "tray":
         return (
           <TrayPanel
@@ -510,11 +655,12 @@ export default function App() {
             }}
             onClose={(item) => {
               api
-                .closeSystrayItem(item.pid)
+                .closeSystrayItem(item.pid, item.exePath)
                 .then(() =>
                   setTimeout(
-                    () => api.getSystrayItems().then(setTrayItems).catch(() => {}),
-                    300,
+                    () =>
+                      api.getSystrayItems().then(setTrayItems).catch(() => {}),
+                    350,
                   ),
                 )
                 .catch(() => {});
@@ -539,34 +685,37 @@ export default function App() {
     }
   };
 
-  // ── Main strip (Apps + Divider + System Controls) ──────────────────────────
+  // ── Main strip ─────────────────────────────────────────────────────────────
   const mainStrip = (
     <div
-      onMouseMove={(e) => setMouseAxisPos(isVertical ? e.clientY : e.clientX)}
-      onMouseLeave={() => setMouseAxisPos(null)}
       onContextMenu={(e) => {
         e.preventDefault();
         setActivePanel(null);
         setContextMenu({ kind: "bar", x: e.clientX, y: e.clientY });
       }}
-      className={`flex items-center ${
-        isVertical ? "flex-col" : "flex-row"
-      } ${
+      className={`flex items-center ${isVertical ? "flex-col" : "flex-row"} ${
         isDocked
           ? isVertical
             ? "h-full w-full justify-between py-2 px-1"
             : "w-full h-full justify-between px-2.5"
           : isVertical
-            ? "py-1.5 px-1.5 gap-1"
-            : "px-1.5 py-1 gap-1"
+            ? "py-2 px-1.5 gap-1"
+            : "px-2 py-1.5 gap-1"
       }`}
     >
-      {/* Apps section (left in docked mode, leading in pill mode) */}
+      {/* Apps row — overflow visible by default (zero clipping & zero scrollbars); hidden-scrollbar fallback only at 15+ apps */}
       <div
-        className={`flex items-center ${
-          isVertical
-            ? "flex-col gap-1 max-h-[65vh] overflow-y-auto borda-scroll"
-            : "flex-row gap-1 max-w-[70vw] overflow-x-auto borda-scroll"
+        ref={appsRowRef}
+        onMouseMove={handleAppsMouseMove}
+        onMouseLeave={() => setMouseLocalAxis(null)}
+        className={`relative flex items-center ${
+          isVertical ? "flex-col gap-1" : "flex-row gap-1"
+        } ${
+          needsAppsOverflow
+            ? isVertical
+              ? "max-h-[calc(100vh-220px)] overflow-y-auto borda-no-scrollbar"
+              : "max-w-[calc(100vw-240px)] overflow-x-auto borda-no-scrollbar"
+            : ""
         }`}
       >
         {dockApps.map((app) => (
@@ -576,11 +725,15 @@ export default function App() {
             edge={config.edge}
             scaleMode={config.pillScale}
             magnification={config.magnification}
-            mouseAxisPos={mouseAxisPos}
+            mouseLocalAxis={mouseLocalAxis}
             isSelectedForPanel={
               activePanel?.type === "windows" && activePanel.appId === app.id
             }
+            hasAnyPanelOpen={hasAnyPanelOpen}
             onClick={() => handleDockAppClick(app)}
+            onMiddleClick={() =>
+              api.launchApp(app.exePath, app.args).catch(() => {})
+            }
             onContextMenu={(e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -588,31 +741,30 @@ export default function App() {
               setContextMenu({ kind: "app", x: e.clientX, y: e.clientY, app });
             }}
             onDragStartApp={(id) => setDraggingPinId(id)}
+            onDragEndApp={() => setDraggingPinId(null)}
             onDropOnApp={handleDropPinned}
           />
         ))}
       </div>
 
-      {/* Divider (in pill mode) */}
       {!isDocked && (
         <div
           className={`shrink-0 bg-white/[0.12] ${
-            isVertical ? "w-5 h-px my-0.5" : "h-5 w-px mx-0.5"
+            isVertical ? "w-5 h-px my-0.5" : "h-5 w-px mx-1"
           }`}
         />
       )}
 
-      {/* System modules (Tray chevron + Network + Volume + Clock + Settings) */}
+      {/* System modules */}
       <div
         className={`flex items-center shrink-0 ${
           isVertical ? "flex-col gap-1" : "flex-row gap-0.5"
         }`}
       >
-        {/* Hidden icons (System Tray) */}
         <motion.button
           whileTap={{ scale: 0.9 }}
           type="button"
-          title="Ícones ocultos"
+          aria-label="Ícones ocultos"
           onClick={() => togglePanel({ type: "tray" })}
           className={`relative flex items-center justify-center w-7 h-7 rounded-lg transition-colors cursor-pointer ${
             activePanel?.type === "tray"
@@ -626,15 +778,10 @@ export default function App() {
           )}
         </motion.button>
 
-        {/* Network */}
         <motion.button
           whileTap={{ scale: 0.9 }}
           type="button"
-          title={
-            network?.connected
-              ? `${network.adapterName} (${network.ipv4})`
-              : "Sem conexão"
-          }
+          aria-label="Rede"
           onClick={() => togglePanel({ type: "network" })}
           className={`flex items-center justify-center w-7 h-7 rounded-lg transition-colors cursor-pointer ${
             activePanel?.type === "network"
@@ -647,11 +794,10 @@ export default function App() {
           <NetIcon className="w-3.5 h-3.5" />
         </motion.button>
 
-        {/* Volume (supports scroll wheel!) */}
         <motion.button
           whileTap={{ scale: 0.9 }}
           type="button"
-          title={audio?.masterMuted ? "Volume: Mudo" : `Volume: ${volPct}%`}
+          aria-label="Volume"
           onClick={() => togglePanel({ type: "volume" })}
           onWheel={handleVolumeWheel}
           className={`flex items-center justify-center w-7 h-7 rounded-lg transition-colors cursor-pointer ${
@@ -665,39 +811,16 @@ export default function App() {
           <VolumeIcon className="w-3.5 h-3.5" />
         </motion.button>
 
-        {/* Compact Clock */}
-        <motion.button
-          whileTap={{ scale: 0.94 }}
-          type="button"
-          title="Calendário"
+        <ClockButton
+          isVertical={isVertical}
+          isActive={activePanel?.type === "calendar"}
           onClick={() => togglePanel({ type: "calendar" })}
-          className={`flex items-center justify-center rounded-lg transition-colors cursor-pointer tabular-nums font-medium ${
-            isVertical
-              ? "flex-col leading-none py-1 px-1.5 text-[11px] gap-0.5"
-              : "px-2 h-7 text-[12px]"
-          } ${
-            activePanel?.type === "calendar"
-              ? "bg-white/[0.15] text-white"
-              : "text-zinc-100 hover:bg-white/[0.08]"
-          }`}
-        >
-          {isVertical ? (
-            <>
-              <span>{hoursStr}</span>
-              <span className="text-zinc-400">{minsStr}</span>
-            </>
-          ) : (
-            <span>
-              {hoursStr}:{minsStr}
-            </span>
-          )}
-        </motion.button>
+        />
 
-        {/* Subtle Settings trigger */}
         <motion.button
           whileTap={{ scale: 0.9 }}
           type="button"
-          title="Configurações do Borda"
+          aria-label="Configurações"
           onClick={() => togglePanel({ type: "settings" })}
           className={`flex items-center justify-center w-6 h-7 rounded-lg transition-colors cursor-pointer ${
             activePanel?.type === "settings"
@@ -711,7 +834,7 @@ export default function App() {
     </div>
   );
 
-  // ── Outer canvas alignment per screen edge ─────────────────────────────────
+  // ── Alignment & geometry classes ───────────────────────────────────────────
   const canvasAlignClass =
     config.edge === "bottom"
       ? "items-end justify-center"
@@ -730,7 +853,6 @@ export default function App() {
           ? "ml-2.5"
           : "mr-2.5";
 
-  // Inside the elastic pill, place the expanded panel toward the center of the screen
   const pillFlexDir =
     config.edge === "bottom"
       ? "flex-col"
@@ -749,7 +871,6 @@ export default function App() {
           ? "border-r h-full w-[50px]"
           : "border-l h-full w-[50px]";
 
-  // Docked mode popover positioning (anchored neatly next to the bar, on the right/system side or left/apps side)
   const dockedPopoverAlign = (() => {
     const isWindowPanel = activePanel?.type === "windows";
     if (config.edge === "bottom") {
@@ -776,11 +897,9 @@ export default function App() {
         }
       }}
     >
-      {/* ── PILL MODE: Unified Dynamic Island / Notch Pixel elastic container ── */}
+      {/* ── PILL MODE ── */}
       {!isDocked && (
         <motion.div
-          ref={islandRef}
-          layout
           initial={false}
           animate={
             visible
@@ -788,49 +907,58 @@ export default function App() {
               : { x: hiddenOffset.x, y: hiddenOffset.y, opacity: 0 }
           }
           transition={SPRING_ELASTIC}
-          onLayoutAnimationComplete={syncRects}
-          className={`borda-surface ${pillMarginClass} flex ${pillFlexDir} items-center overflow-hidden ${
-            activePanel ? "rounded-[22px]" : "rounded-[18px]"
-          }`}
+          onAnimationComplete={syncRects}
+          className={pillMarginClass}
         >
-          <AnimatePresence mode="popLayout" initial={false}>
-            {activePanel && (
-              <motion.div
-                key={
-                  activePanel.type === "windows"
-                    ? `win-${activePanel.appId}`
-                    : activePanel.type
-                }
-                layout
-                initial={{ opacity: 0, scale: 0.94 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.94 }}
-                transition={SPRING_ELASTIC}
-                className={`w-full flex justify-center ${
-                  config.edge === "bottom"
-                    ? "border-b border-white/[0.08]"
-                    : config.edge === "top"
-                      ? "border-t border-white/[0.08]"
-                      : config.edge === "left"
-                        ? "border-l border-white/[0.08]"
-                        : "border-r border-white/[0.08]"
-                }`}
-              >
-                {renderPanelContent()}
-              </motion.div>
-            )}
-          </AnimatePresence>
+          <motion.div
+            ref={islandRef}
+            layout
+            transition={SPRING_ELASTIC}
+            onLayoutAnimationComplete={syncRects}
+            className={`borda-surface flex ${pillFlexDir} items-center ${
+              activePanel ? "rounded-[22px] overflow-hidden" : "rounded-[18px]"
+            }`}
+          >
+            <AnimatePresence
+              mode="popLayout"
+              initial={false}
+              onExitComplete={syncRects}
+            >
+              {activePanel && (
+                <motion.div
+                  key={
+                    activePanel.type === "windows"
+                      ? `win-${activePanel.appId}`
+                      : activePanel.type
+                  }
+                  initial={{ opacity: 0, scale: 0.95 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.95 }}
+                  transition={SPRING_ELASTIC}
+                  className={`w-full flex justify-center ${
+                    config.edge === "bottom"
+                      ? "border-b border-white/[0.08]"
+                      : config.edge === "top"
+                        ? "border-t border-white/[0.08]"
+                        : config.edge === "left"
+                          ? "border-l border-white/[0.08]"
+                          : "border-r border-white/[0.08]"
+                  }`}
+                >
+                  {renderPanelContent()}
+                </motion.div>
+              )}
+            </AnimatePresence>
 
-          <motion.div layout="position" className="shrink-0">
-            {mainStrip}
+            <div className="shrink-0">{mainStrip}</div>
           </motion.div>
         </motion.div>
       )}
 
-      {/* ── DOCKED MODE: Full-edge classic bar + elastic attached popover ── */}
+      {/* ── DOCKED MODE ── */}
       {isDocked && (
         <>
-          <AnimatePresence mode="wait">
+          <AnimatePresence mode="wait" onExitComplete={syncRects}>
             {visible && activePanel && (
               <motion.div
                 ref={dockedPopoverRef}
@@ -842,15 +970,35 @@ export default function App() {
                 initial={{
                   opacity: 0,
                   scale: 0.93,
-                  y: config.edge === "top" ? -10 : config.edge === "bottom" ? 10 : 0,
-                  x: config.edge === "left" ? -10 : config.edge === "right" ? 10 : 0,
+                  y:
+                    config.edge === "top"
+                      ? -10
+                      : config.edge === "bottom"
+                        ? 10
+                        : 0,
+                  x:
+                    config.edge === "left"
+                      ? -10
+                      : config.edge === "right"
+                        ? 10
+                        : 0,
                 }}
                 animate={{ opacity: 1, scale: 1, x: 0, y: 0 }}
                 exit={{
                   opacity: 0,
                   scale: 0.93,
-                  y: config.edge === "top" ? -8 : config.edge === "bottom" ? 8 : 0,
-                  x: config.edge === "left" ? -8 : config.edge === "right" ? 8 : 0,
+                  y:
+                    config.edge === "top"
+                      ? -8
+                      : config.edge === "bottom"
+                        ? 8
+                        : 0,
+                  x:
+                    config.edge === "left"
+                      ? -8
+                      : config.edge === "right"
+                        ? 8
+                        : 0,
                 }}
                 transition={SPRING_ELASTIC}
                 onAnimationComplete={syncRects}
@@ -870,6 +1018,7 @@ export default function App() {
                 : { x: hiddenOffset.x, y: hiddenOffset.y, opacity: 0 }
             }
             transition={SPRING_ELASTIC}
+            onAnimationComplete={syncRects}
             className={`borda-docked-surface ${dockedBorderClass}`}
           >
             {mainStrip}
@@ -877,12 +1026,13 @@ export default function App() {
         </>
       )}
 
-      {/* ── Right-click Context Menu ── */}
-      <AnimatePresence>
+      {/* ── Right-click Context Menu (always positioned away from bar) ── */}
+      <AnimatePresence onExitComplete={syncRects}>
         {contextMenu && (
           <AppContextMenu
             menu={contextMenu}
             menuRef={contextMenuRef}
+            edge={config.edge}
             isDocked={isDocked}
             onPin={(app) => {
               api.pinApp(app.name, app.exePath).then(setConfig).catch(() => {});

@@ -63,7 +63,7 @@ input[type="range"].borda-slider::-webkit-slider-thumb:active {
   transform: scale(0.95);
 }
 
-/* Ultra-subtle custom scrollbar for expandable lists */
+/* Ultra-subtle custom scrollbar for expandable lists ONLY */
 .borda-scroll::-webkit-scrollbar {
   width: 4px;
   height: 4px;
@@ -80,6 +80,14 @@ input[type="range"].borda-slider::-webkit-slider-thumb:active {
 
 .borda-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.28);
+}
+
+/* Hide scrollbars cleanly when needed on dense icon rows */
+.borda-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.borda-no-scrollbar {
+  scrollbar-width: none;
 }
 
 .tabular-nums {

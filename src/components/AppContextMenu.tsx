@@ -1,7 +1,7 @@
 import React from "react";
 import { motion } from "motion/react";
 import { Pin, PinOff, Plus, Settings, X, Power, Layers } from "lucide-react";
-import type { DockAppGroup } from "../types";
+import type { DockAppGroup, Edge } from "../types";
 
 export type ContextMenuState =
   | null
@@ -20,6 +20,7 @@ export type ContextMenuState =
 interface AppContextMenuProps {
   menu: ContextMenuState;
   menuRef: React.RefObject<HTMLDivElement | null>;
+  edge: Edge;
   isDocked: boolean;
   onPin: (app: DockAppGroup) => void;
   onUnpin: (app: DockAppGroup) => void;
@@ -34,6 +35,7 @@ interface AppContextMenuProps {
 export const AppContextMenu: React.FC<AppContextMenuProps> = ({
   menu,
   menuRef,
+  edge,
   isDocked,
   onPin,
   onUnpin,
@@ -46,23 +48,37 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
 }) => {
   if (!menu) return null;
 
-  // Keep menu comfortably inside viewport bounds
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const approxW = 200;
-  const approxH = 155;
-  const left = Math.max(8, Math.min(menu.x, vw - approxW - 8));
-  const top = Math.max(8, Math.min(menu.y - approxH / 2, vh - approxH - 8));
+  const menuW = 200;
+  const menuH = 160;
+  const barClearance = isDocked ? 56 : 64;
+
+  // Always position the menu cleanly AWAY from the bar edge (never covering the bar itself)
+  let posStyle: React.CSSProperties;
+  if (edge === "bottom") {
+    const left = Math.max(10, Math.min(menu.x - menuW / 2, vw - menuW - 10));
+    posStyle = { left, bottom: barClearance };
+  } else if (edge === "top") {
+    const left = Math.max(10, Math.min(menu.x - menuW / 2, vw - menuW - 10));
+    posStyle = { left, top: barClearance };
+  } else if (edge === "left") {
+    const top = Math.max(10, Math.min(menu.y - menuH / 2, vh - menuH - 10));
+    posStyle = { left: barClearance + 4, top };
+  } else {
+    const top = Math.max(10, Math.min(menu.y - menuH / 2, vh - menuH - 10));
+    posStyle = { right: barClearance + 4, top };
+  }
 
   return (
     <motion.div
       ref={menuRef}
-      initial={{ opacity: 0, scale: 0.94, y: 4 }}
+      initial={{ opacity: 0, scale: 0.94, y: edge === "top" ? -4 : 4 }}
       animate={{ opacity: 1, scale: 1, y: 0 }}
-      exit={{ opacity: 0, scale: 0.94, y: 4 }}
+      exit={{ opacity: 0, scale: 0.94, y: edge === "top" ? -4 : 4 }}
       transition={{ type: "spring", stiffness: 540, damping: 32 }}
-      style={{ left, top }}
-      className="fixed z-50 w-[196px] p-1.5 rounded-xl borda-surface flex flex-col gap-0.5"
+      style={posStyle}
+      className="fixed z-50 w-[200px] p-1.5 rounded-xl borda-surface flex flex-col gap-0.5"
       onContextMenu={(e) => e.preventDefault()}
     >
       {menu.kind === "app" ? (

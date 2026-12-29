@@ -1,5 +1,5 @@
 use crate::win::icons::get_icon_for_path;
-use crate::win::windows::{focus_window, get_process_exe_path, launch_app};
+use crate::win::windows::{focus_window, get_class_name, get_process_exe_path, launch_app};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -11,15 +11,16 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_READ, REG_SZ, REG_VALUE_TYPE,
+    KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
-use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetWindowThreadProcessId, PostMessageW, ShowWindow, SW_RESTORE,
-    SW_SHOW, WM_CLOSE,
+    EnumWindows, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    PostMessageW, ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    WS_CAPTION, WS_EX_TOOLWINDOW, WS_SYSMENU,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,8 +41,28 @@ fn wide_null(s: &str) -> Vec<u16> {
         .collect()
 }
 
+fn expand_env_vars(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let wide = wide_null(raw);
+    unsafe {
+        let needed = ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), None);
+        if needed == 0 || needed > 4096 {
+            return raw.to_string();
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), Some(&mut buf));
+        if written == 0 {
+            return raw.to_string();
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+}
+
 fn expand_known_folder_guid(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = expand_env_vars(raw.trim());
     if trimmed.starts_with('{') {
         if let Some(end) = trimmed.find('}') {
             let guid_str = &trimmed[1..end];
@@ -63,7 +84,7 @@ fn expand_known_folder_guid(raw: &str) -> String {
             }
         }
     }
-    trimmed.to_string()
+    trimmed
 }
 
 fn read_reg_string(hkey: HKEY, value_name: &str) -> Option<String> {
@@ -85,7 +106,7 @@ fn read_reg_string(hkey: HKEY, value_name: &str) -> Option<String> {
         {
             return None;
         }
-        if reg_type != REG_SZ {
+        if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
             return None;
         }
 
@@ -108,7 +129,12 @@ fn read_reg_string(hkey: HKEY, value_name: &str) -> Option<String> {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
-        Some(String::from_utf16_lossy(&wide[..len]))
+        let val = String::from_utf16_lossy(&wide[..len]);
+        if reg_type == REG_EXPAND_SZ {
+            Some(expand_env_vars(&val))
+        } else {
+            Some(val)
+        }
     }
 }
 
@@ -160,8 +186,6 @@ fn friendly_name(exe_path: &str, tooltip: &str) -> String {
     "Tray App".to_string()
 }
 
-/// Discovers active Windows 11 system tray apps by cross-referencing
-/// HKCU\Control Panel\NotifyIconSettings with currently running processes.
 pub fn get_systray_items() -> Vec<TrayItem> {
     let running = running_processes_by_exe();
     let mut items = Vec::new();
@@ -220,7 +244,6 @@ pub fn get_systray_items() -> Vec<TrayItem> {
                 let expanded = expand_known_folder_guid(&raw_exe);
                 let lower = expanded.to_lowercase();
 
-                // Skip noisy internal Windows shell binaries that aren't user tray apps
                 let skip = lower.ends_with("explorer.exe")
                     || lower.ends_with("sihost.exe")
                     || lower.ends_with("shellexperiencehost.exe")
@@ -262,85 +285,149 @@ pub fn get_systray_items() -> Vec<TrayItem> {
     items
 }
 
-struct FindPidWinCtx {
-    target_pid: u32,
-    found: HWND,
+struct FindAppWinCtx {
+    target_pids: HashSet<u32>,
+    visible_match: HWND,
+    hidden_app_match: HWND,
 }
 
-unsafe extern "system" fn find_pid_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let ctx = &mut *(lparam.0 as *mut FindPidWinCtx);
+fn is_internal_os_helper_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "IME"
+            | "MSCTFIME UI"
+            | "GDI+ Hook Window Class"
+            | "OleMainThreadWndClass"
+            | "CicMarshalWndClass"
+            | "DummyDWMListenerWindow"
+    )
+}
+
+unsafe extern "system" fn find_app_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut FindAppWinCtx);
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == ctx.target_pid {
-        let mut buf = [0u16; 64];
-        let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf);
-        if len > 0 {
-            ctx.found = hwnd;
-            return BOOL(0);
-        }
+    if !ctx.target_pids.contains(&pid) {
+        return BOOL(1);
     }
+
+    let cls = get_class_name(hwnd);
+    if is_internal_os_helper_class(&cls) {
+        return BOOL(1);
+    }
+
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return BOOL(1);
+    }
+
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    let looks_like_app_win = (style & (WS_CAPTION.0 | WS_SYSMENU.0)) != 0;
+    if !looks_like_app_win {
+        return BOOL(1);
+    }
+
+    let mut buf = [0u16; 128];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    if len <= 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&buf[..len as usize]);
+    if matches!(
+        title.as_str(),
+        "Default IME" | "MSCTFIME UI" | "GDI+ Window" | "OleMainThreadWndName"
+    ) {
+        return BOOL(1);
+    }
+
+    if IsWindowVisible(hwnd).as_bool() {
+        ctx.visible_match = hwnd;
+        return BOOL(0);
+    } else if ctx.hidden_app_match.is_invalid() {
+        ctx.hidden_app_match = hwnd;
+    }
+
     BOOL(1)
 }
 
-pub fn activate_systray_item(pid: u32, exe_path: &str) -> Result<(), String> {
-    // First try to restore/focus an existing window of that process
-    let mut ctx = FindPidWinCtx {
-        target_pid: pid,
-        found: HWND::default(),
-    };
-    unsafe {
-        let _ = EnumWindows(
-            Some(find_pid_window_proc),
-            LPARAM(&mut ctx as *mut FindPidWinCtx as isize),
-        );
-        if !ctx.found.is_invalid() {
-            let _ = ShowWindow(ctx.found, SW_SHOW);
-            let _ = ShowWindow(ctx.found, SW_RESTORE);
-            focus_window(ctx.found.0 as usize as u64);
-            return Ok(());
-        }
-    }
-
-    // Single-instance tray apps (Discord, Steam, Spotify, ShareX, etc.) reopen their UI when launched again
+fn collect_pids_for_exe(pid: u32, exe_path: &str) -> HashSet<u32> {
+    let mut set = HashSet::new();
+    set.insert(pid);
     if !exe_path.is_empty() {
-        launch_app(exe_path, None)?;
-    }
-    Ok(())
-}
-
-pub fn close_systray_item(pid: u32) -> Result<(), String> {
-    // Try graceful WM_CLOSE on any window owned by PID, then fallback to TerminateProcess
-    let mut ctx = FindPidWinCtx {
-        target_pid: pid,
-        found: HWND::default(),
-    };
-    unsafe {
-        let _ = EnumWindows(
-            Some(find_pid_window_proc),
-            LPARAM(&mut ctx as *mut FindPidWinCtx as isize),
-        );
-        if !ctx.found.is_invalid() {
-            let _ = PostMessageW(ctx.found, WM_CLOSE, WPARAM(0), LPARAM(0));
-            return Ok(());
-        }
-
-        if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-            let _ = TerminateProcess(handle, 0);
-            let _ = CloseHandle(handle);
-            return Ok(());
-        }
-    }
-    Err("Não foi possível encerrar o processo".to_string())
-}
-
-pub fn open_native_tray_overflow() {
-    let cls = wide_null("NotifyIconOverflowWindow");
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-            if !hwnd.is_invalid() {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                focus_window(hwnd.0 as usize as u64);
+        let running = running_processes_by_exe();
+        if let Some(pids) = running.get(&exe_path.to_lowercase()) {
+            for &p in pids {
+                set.insert(p);
             }
         }
     }
+    set
+}
+
+pub fn activate_systray_item(pid: u32, exe_path: &str) -> Result<(), String> {
+    let target_pids = collect_pids_for_exe(pid, exe_path);
+    let mut ctx = FindAppWinCtx {
+        target_pids,
+        visible_match: HWND::default(),
+        hidden_app_match: HWND::default(),
+    };
+
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_app_window_proc),
+            LPARAM(&mut ctx as *mut FindAppWinCtx as isize),
+        );
+        if !ctx.visible_match.is_invalid() {
+            let _ = ShowWindowAsync(ctx.visible_match, SW_RESTORE);
+            focus_window(ctx.visible_match.0 as usize as u64);
+            return Ok(());
+        }
+    }
+
+    // Prefer re-launching single-instance tray apps (Discord, Steam, Spotify, ShareX)
+    // over blindly calling SW_SHOW on an internal hidden window.
+    if !exe_path.is_empty() && launch_app(exe_path, None).is_ok() {
+        return Ok(());
+    }
+
+    if !ctx.hidden_app_match.is_invalid() {
+        unsafe {
+            let _ = ShowWindowAsync(ctx.hidden_app_match, SW_SHOW);
+            let _ = ShowWindowAsync(ctx.hidden_app_match, SW_RESTORE);
+        }
+        focus_window(ctx.hidden_app_match.0 as usize as u64);
+    }
+
+    Ok(())
+}
+
+/// Gracefully requests close via WM_CLOSE on real app windows (never silently hard-kills with TerminateProcess).
+pub fn close_systray_item(pid: u32, exe_path: &str) -> Result<(), String> {
+    let target_pids = collect_pids_for_exe(pid, exe_path);
+    let mut ctx = FindAppWinCtx {
+        target_pids,
+        visible_match: HWND::default(),
+        hidden_app_match: HWND::default(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_app_window_proc),
+            LPARAM(&mut ctx as *mut FindAppWinCtx as isize),
+        );
+        let target = if !ctx.visible_match.is_invalid() {
+            ctx.visible_match
+        } else {
+            ctx.hidden_app_match
+        };
+        if !target.is_invalid() {
+            let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+            return Ok(());
+        }
+    }
+    Err("Nenhuma janela fechável encontrada para este app da bandeja".to_string())
+}
+
+pub fn open_native_tray_overflow() {
+    // Open Windows 11 taskbar tray settings / icons page safely
+    let _ = launch_app("ms-settings:taskbar", None);
 }

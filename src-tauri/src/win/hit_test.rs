@@ -4,11 +4,13 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetCursorPos, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -42,6 +44,7 @@ pub struct HitTestState {
     pub is_fullscreen: bool,
     pub should_dodge: bool,
     pub has_open_panel: bool,
+    pub panel_opened_at: Option<Instant>,
     pub interactive_rects: Vec<RectF>,
     pub currently_visible: bool,
     pub click_through: bool,
@@ -55,7 +58,7 @@ impl HitTestState {
             canvas_x: monitor.x,
             canvas_y: monitor.y,
             canvas_w: monitor.width,
-            canvas_h: 440,
+            canvas_h: 460,
             edge: Edge::Bottom,
             mode: BarMode::Pill,
             intellihide: true,
@@ -63,27 +66,17 @@ impl HitTestState {
             is_fullscreen: false,
             should_dodge: false,
             has_open_panel: false,
+            panel_opened_at: None,
             interactive_rects: Vec::new(),
             currently_visible: true,
-            click_through: false,
+            click_through: true,
         }
     }
 }
 
-pub fn apply_window_ex_styles(hwnd_val: isize, click_through: bool) {
-    if hwnd_val == 0 {
-        return;
-    }
-    unsafe {
-        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
-        let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        ex |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
-        if click_through {
-            ex |= WS_EX_TRANSPARENT.0;
-        } else {
-            ex &= !WS_EX_TRANSPARENT.0;
-        }
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+pub fn set_click_through(app: &AppHandle, ignore_cursor: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_ignore_cursor_events(ignore_cursor);
     }
 }
 
@@ -92,7 +85,7 @@ pub fn position_canvas_for_edge(
     edge: Edge,
     monitor: &MonitorBounds,
 ) -> (i32, i32, i32, i32) {
-    let canvas_depth = (460.0 * monitor.scale_factor).round() as i32;
+    let canvas_depth = (480.0 * monitor.scale_factor).round() as i32;
     let (x, y, w, h) = match edge {
         Edge::Top => (monitor.x, monitor.y, monitor.width, canvas_depth.min(monitor.height)),
         Edge::Bottom => {
@@ -138,98 +131,132 @@ pub fn start_hit_test_loop(app: AppHandle, state: Arc<Mutex<HitTestState>>) {
     std::thread::spawn(move || {
         let mut edge_bump_since: Option<Instant> = None;
         let mut leave_since: Option<Instant> = None;
-        let mut revealed_by_bump = false;
+        let mut was_mouse_down = false;
+        let mut was_esc_down = false;
+        let mut dragging_inside = false;
+
+        // Start fully click-through so desktop is immediately clickable until cursor enters pill
+        set_click_through(&app, true);
 
         loop {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(16));
 
             let mut pt = POINT::default();
-            let got_cursor = unsafe { GetCursorPos(&mut pt).is_ok() };
-            if !got_cursor {
+            if unsafe { GetCursorPos(&mut pt).is_err() } {
                 continue;
             }
 
+            let mouse_down = unsafe {
+                (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+            };
+            let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+
+            let just_clicked = mouse_down && !was_mouse_down;
+            let just_pressed_esc = esc_down && !was_esc_down;
+            was_mouse_down = mouse_down;
+            was_esc_down = esc_down;
+
+            if !mouse_down {
+                dragging_inside = false;
+            }
+
             let mut emit_vis: Option<VisibilityPayload> = None;
-            let mut apply_ct: Option<(isize, bool)> = None;
+            let mut emit_dismiss = false;
+            let mut apply_ct: Option<bool> = None;
 
             {
                 let mut st = state.lock();
                 let mon = st.monitor;
                 let scale = mon.scale_factor.max(0.5);
 
-                // Local CSS logical coordinates inside the Tauri canvas
                 let local_x = (pt.x - st.canvas_x) as f64 / scale;
                 let local_y = (pt.y - st.canvas_y) as f64 / scale;
 
-                let pad = if st.has_open_panel { 10.0 } else { 6.0 };
-                let inside_interactive = st.interactive_rects.iter().any(|r| {
+                let click_pad = 3.0;
+                let inside_click = st.interactive_rects.iter().any(|r| {
                     r.width > 1.0
                         && r.height > 1.0
-                        && local_x >= r.x - pad
-                        && local_x <= r.x + r.width + pad
-                        && local_y >= r.y - pad
-                        && local_y <= r.y + r.height + pad
+                        && local_x >= r.x - click_pad
+                        && local_x <= r.x + r.width + click_pad
+                        && local_y >= r.y - click_pad
+                        && local_y <= r.y + r.height + click_pad
                 });
 
-                // Check if cursor is brushing the active screen edge ("atritozinho")
+                // Keep pointer capture intact while dragging a slider or pinned app!
+                if just_clicked && inside_click && st.currently_visible {
+                    dragging_inside = true;
+                }
+
+                let hover_pad = 18.0;
+                let inside_hover_zone = st.interactive_rects.iter().any(|r| {
+                    r.width > 1.0
+                        && r.height > 1.0
+                        && local_x >= r.x - hover_pad
+                        && local_x <= r.x + r.width + hover_pad
+                        && local_y >= r.y - hover_pad
+                        && local_y <= r.y + r.height + hover_pad
+                });
+
+                // Dismiss open panel on Escape or outside click (after a 160ms grace window so opening click never self-dismisses)
+                if st.has_open_panel {
+                    let grace_elapsed = st
+                        .panel_opened_at
+                        .map(|t| t.elapsed() >= Duration::from_millis(160))
+                        .unwrap_or(true);
+                    if just_pressed_esc || (!inside_click && just_clicked && grace_elapsed) {
+                        emit_dismiss = true;
+                    }
+                }
+
+                // 2D multi-monitor-safe edge friction detection ("atritozinho")
+                let within_x = pt.x >= mon.x && pt.x < mon.x + mon.width;
+                let within_y = pt.y >= mon.y && pt.y < mon.y + mon.height;
                 let on_edge = match st.edge {
-                    Edge::Top => pt.y <= mon.y + 2,
-                    Edge::Bottom => pt.y >= mon.y + mon.height - 3,
-                    Edge::Left => pt.x <= mon.x + 2,
-                    Edge::Right => pt.x >= mon.x + mon.width - 3,
+                    Edge::Top => within_x && pt.y >= mon.y && pt.y <= mon.y + 2,
+                    Edge::Bottom => {
+                        within_x && pt.y <= mon.y + mon.height && pt.y >= mon.y + mon.height - 3
+                    }
+                    Edge::Left => within_y && pt.x >= mon.x && pt.x <= mon.x + 2,
+                    Edge::Right => {
+                        within_y && pt.x <= mon.x + mon.width && pt.x >= mon.x + mon.width - 3
+                    }
                 };
 
-                // Compute desired visibility
                 let desired_visible = if st.is_fullscreen && st.hide_in_fullscreen {
                     edge_bump_since = None;
                     leave_since = None;
-                    revealed_by_bump = false;
                     false
                 } else if st.mode == BarMode::Docked || !st.intellihide {
                     edge_bump_since = None;
                     leave_since = None;
-                    revealed_by_bump = false;
                     true
                 } else if !st.should_dodge {
-                    // Desktop clear / no overlapping window
                     edge_bump_since = None;
                     leave_since = None;
-                    revealed_by_bump = false;
                     true
-                } else {
-                    // Pill mode + Intellihide + window is maximized/overlapping
-                    if st.has_open_panel {
+                } else if st.has_open_panel || dragging_inside {
+                    leave_since = None;
+                    true
+                } else if st.currently_visible {
+                    if inside_hover_zone || on_edge {
                         leave_since = None;
                         true
-                    } else if st.currently_visible {
-                        if inside_interactive || on_edge {
-                            leave_since = None;
-                            true
-                        } else {
-                            let since = leave_since.get_or_insert_with(Instant::now);
-                            if since.elapsed() >= Duration::from_millis(320) {
-                                revealed_by_bump = false;
-                                false
-                            } else {
-                                true
-                            }
-                        }
                     } else {
-                        // Currently hidden: require a deliberate ~75ms edge brush ("atritozinho")
-                        if on_edge {
-                            let since = edge_bump_since.get_or_insert_with(Instant::now);
-                            if since.elapsed() >= Duration::from_millis(75) {
-                                revealed_by_bump = true;
-                                leave_since = None;
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            edge_bump_since = None;
-                            revealed_by_bump
-                        }
+                        let since = leave_since.get_or_insert_with(Instant::now);
+                        since.elapsed() < Duration::from_millis(450)
                     }
+                } else if on_edge {
+                    let since = edge_bump_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(80) {
+                        leave_since = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    edge_bump_since = None;
+                    false
                 };
 
                 if desired_visible != st.currently_visible {
@@ -247,15 +274,19 @@ pub fn start_hit_test_loop(app: AppHandle, state: Arc<Mutex<HitTestState>>) {
                     });
                 }
 
-                let desired_click_through = !st.currently_visible || !inside_interactive;
+                let desired_click_through =
+                    !st.currently_visible || (!inside_click && !dragging_inside);
                 if desired_click_through != st.click_through {
                     st.click_through = desired_click_through;
-                    apply_ct = Some((st.borda_hwnd, desired_click_through));
+                    apply_ct = Some(desired_click_through);
                 }
             }
 
-            if let Some((hwnd, ct)) = apply_ct {
-                apply_window_ex_styles(hwnd, ct);
+            if let Some(ct) = apply_ct {
+                set_click_through(&app, ct);
+            }
+            if emit_dismiss {
+                let _ = app.emit("borda://dismiss", ());
             }
             if let Some(payload) = emit_vis {
                 let _ = app.emit("borda://visibility", payload);

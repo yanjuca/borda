@@ -1,3 +1,4 @@
+use crate::win::com::ComGuard;
 use crate::win::icons::get_icon_for_path;
 use crate::win::windows::get_process_exe_path;
 use serde::{Deserialize, Serialize};
@@ -9,14 +10,11 @@ use windows::core::{GUID, HRESULT, Interface, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    eCommunications, eConsole, eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
-    ERole,
+    eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
+    AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE, ERole,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-    STGM_READ,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +44,17 @@ pub struct AudioState {
     pub default_device_name: String,
     pub devices: Vec<AudioDevice>,
     pub sessions: Vec<AppAudioSession>,
+}
+
+fn empty_audio_state() -> AudioState {
+    AudioState {
+        master_volume: 0.0,
+        master_muted: true,
+        default_device_id: String::new(),
+        default_device_name: "Sem dispositivo de áudio".to_string(),
+        devices: Vec::new(),
+        sessions: Vec::new(),
+    }
 }
 
 fn device_id_string(dev: &IMMDevice) -> String {
@@ -87,14 +96,15 @@ fn friendly_name_from_exe(exe_path: &str, fallback: &str) -> String {
 }
 
 pub fn get_audio_state() -> Result<AudioState, String> {
+    let _com = ComGuard::init_sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
 
-        let default_dev = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .map_err(|e| e.to_string())?;
+        // Return clean empty state when no audio output device is connected
+        let Ok(default_dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return Ok(empty_audio_state());
+        };
 
         let default_device_id = device_id_string(&default_dev);
         let default_device_name = device_friendly_name(&default_dev);
@@ -108,7 +118,6 @@ pub fn get_audio_state() -> Result<AudioState, String> {
             .map(|b| b.as_bool())
             .unwrap_or(false);
 
-        // Enumerate output devices
         let mut devices = Vec::new();
         if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
             let count = collection.GetCount().unwrap_or(0);
@@ -126,8 +135,8 @@ pub fn get_audio_state() -> Result<AudioState, String> {
             }
         }
 
-        // Enumerate per-app audio sessions
-        let mut session_map: HashMap<u32, AppAudioSession> = HashMap::new();
+        // Deduplicate sessions by PID, skipping Expired sessions and preferring Active sessions
+        let mut session_map: HashMap<u32, (bool, AppAudioSession)> = HashMap::new();
         if let Ok(mgr) = default_dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
             if let Ok(sess_enum) = mgr.GetSessionEnumerator() {
                 let count = sess_enum.GetCount().unwrap_or(0);
@@ -135,6 +144,16 @@ pub fn get_audio_state() -> Result<AudioState, String> {
                     let Ok(ctrl) = sess_enum.GetSession(i) else {
                         continue;
                     };
+                    if let Ok(state) = ctrl.GetState() {
+                        if state == AudioSessionStateExpired {
+                            continue;
+                        }
+                    }
+                    let is_active_sess = ctrl
+                        .GetState()
+                        .map(|s| s == AudioSessionStateActive)
+                        .unwrap_or(false);
+
                     let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
                         continue;
                     };
@@ -171,19 +190,33 @@ pub fn get_audio_state() -> Result<AudioState, String> {
                     let name = friendly_name_from_exe(&exe_path, &raw_name);
                     let icon_data_url = get_icon_for_path(&exe_path);
 
-                    session_map.entry(pid).or_insert(AppAudioSession {
-                        pid,
-                        name,
-                        exe_path,
-                        volume,
-                        muted,
-                        icon_data_url,
-                    });
+                    let should_replace = session_map
+                        .get(&pid)
+                        .map(|(was_active, _)| is_active_sess && !*was_active)
+                        .unwrap_or(true);
+
+                    if should_replace {
+                        session_map.insert(
+                            pid,
+                            (
+                                is_active_sess,
+                                AppAudioSession {
+                                    pid,
+                                    name,
+                                    exe_path,
+                                    volume,
+                                    muted,
+                                    icon_data_url,
+                                },
+                            ),
+                        );
+                    }
                 }
             }
         }
 
-        let mut sessions: Vec<AppAudioSession> = session_map.into_values().collect();
+        let mut sessions: Vec<AppAudioSession> =
+            session_map.into_values().map(|(_, s)| s).collect();
         sessions.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
         Ok(AudioState {
@@ -198,9 +231,9 @@ pub fn get_audio_state() -> Result<AudioState, String> {
 }
 
 pub fn set_master_volume(volume: f32) -> Result<(), String> {
+    let _com = ComGuard::init_sta();
     let clamped = volume.clamp(0.0, 1.0);
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
         let dev = enumerator
@@ -219,8 +252,8 @@ pub fn set_master_volume(volume: f32) -> Result<(), String> {
 }
 
 pub fn set_master_mute(muted: bool) -> Result<(), String> {
+    let _com = ComGuard::init_sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
         let dev = enumerator
@@ -236,9 +269,9 @@ pub fn set_master_mute(muted: bool) -> Result<(), String> {
 }
 
 pub fn set_app_volume(target_pid: u32, volume: f32) -> Result<(), String> {
+    let _com = ComGuard::init_sta();
     let clamped = volume.clamp(0.0, 1.0);
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
         let dev = enumerator
@@ -267,8 +300,8 @@ pub fn set_app_volume(target_pid: u32, volume: f32) -> Result<(), String> {
 }
 
 pub fn set_app_mute(target_pid: u32, muted: bool) -> Result<(), String> {
+    let _com = ComGuard::init_sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
         let dev = enumerator
@@ -293,7 +326,6 @@ pub fn set_app_mute(target_pid: u32, muted: bool) -> Result<(), String> {
     Ok(())
 }
 
-// Undocumented Windows IPolicyConfig COM interface for switching default audio output device
 const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
 
@@ -306,7 +338,7 @@ struct IPolicyConfigVtbl {
     ) -> HRESULT,
     add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
     release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
-    _pad: [*const std::ffi::c_void; 10], // slots 3..=12
+    _pad: [*const std::ffi::c_void; 10],
     set_default_endpoint:
         unsafe extern "system" fn(*mut std::ffi::c_void, PCWSTR, ERole) -> HRESULT,
 }
@@ -317,13 +349,13 @@ struct IPolicyConfigRaw {
 }
 
 pub fn set_default_audio_device(device_id: &str) -> Result<(), String> {
+    let _com = ComGuard::init_sta();
     let wide: Vec<u16> = OsStr::new(device_id)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let mut raw_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
 
         let hr = windows::Win32::System::Com::CoCreateInstance::<_, windows::core::IUnknown>(
@@ -342,10 +374,14 @@ pub fn set_default_audio_device(device_id: &str) -> Result<(), String> {
 
         let policy = &*(raw_ptr as *const IPolicyConfigRaw);
         let vtbl = &*policy.vtbl;
-        let _ = (vtbl.set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eConsole);
-        let _ = (vtbl.set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eMultimedia);
-        let _ = (vtbl.set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eCommunications);
+        let r1 = (vtbl.set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eConsole);
+        let r2 = (vtbl.set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eMultimedia);
+        let r3 = (vtbl.set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eCommunications);
         let _ = (vtbl.release)(raw_ptr);
+
+        if r1.is_err() && r2.is_err() && r3.is_err() {
+            return Err("Falha ao trocar dispositivo de áudio padrão".to_string());
+        }
     }
 
     Ok(())

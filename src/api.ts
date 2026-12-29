@@ -21,10 +21,9 @@ export const api = {
   reorderPinnedApps: (orderedIds: string[]) =>
     invoke<BordaConfig>("reorder_pinned_apps", { orderedIds }),
 
-  // Layout & Hit-testing
-  reportInteractiveRects: (rects: RectF[]) =>
-    invoke<void>("report_interactive_rects", { rects }),
-  setPanelOpen: (open: boolean) => invoke<void>("set_panel_open", { open }),
+  // Layout & Hit-testing (atomic rects + panel open state)
+  reportInteractiveRects: (rects: RectF[], hasOpenPanel: boolean) =>
+    invoke<void>("report_interactive_rects", { rects, hasOpenPanel }),
 
   // Windows
   getWindowsSnapshot: () => invoke<WindowSnapshot>("get_windows_snapshot"),
@@ -55,7 +54,8 @@ export const api = {
   getSystrayItems: () => invoke<TrayItem[]>("get_systray_items"),
   activateSystrayItem: (pid: number, exePath: string) =>
     invoke<void>("activate_systray_item", { pid, exePath }),
-  closeSystrayItem: (pid: number) => invoke<void>("close_systray_item", { pid }),
+  closeSystrayItem: (pid: number, exePath: string) =>
+    invoke<void>("close_systray_item", { pid, exePath }),
   openNativeTrayOverflow: () => invoke<void>("open_native_tray_overflow"),
 
   // Lifecycle
@@ -68,4 +68,6 @@ export const api = {
     listen<VisibilityPayload>("borda://visibility", (e) => cb(e.payload)),
   onConfig: (cb: (cfg: BordaConfig) => void): Promise<UnlistenFn> =>
     listen<BordaConfig>("borda://config", (e) => cb(e.payload)),
+  onDismiss: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("borda://dismiss", () => cb()),
 };
