@@ -86,7 +86,7 @@ export default function App() {
   const [calendarNow, setCalendarNow] = useState(() => new Date());
 
   const [mouseLocalAxis, setMouseLocalAxis] = useState<number | null>(null);
-  const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
+  const [draggingAppId, setDraggingAppId] = useState<string | null>(null);
   const [barExtent, setBarExtent] = useState<number>(0);
   const [panelExtent, setPanelExtent] = useState<number>(344);
   const [panelExiting, setPanelExiting] = useState<boolean>(false);
@@ -728,21 +728,27 @@ export default function App() {
     });
   }, []);
 
-  const handleDropPinned = useCallback(
-    (targetId: string) => {
-      if (!draggingPinId || draggingPinId === targetId) return;
-      const ids = config.pinnedApps.map((p) => p.id.toLowerCase());
-      const fromIdx = ids.indexOf(draggingPinId.toLowerCase());
-      const toIdx = ids.indexOf(targetId.toLowerCase());
-      if (fromIdx === -1 || toIdx === -1) return;
-      const reordered = [...ids];
-      const [moved] = reordered.splice(fromIdx, 1);
-      reordered.splice(toIdx, 0, moved);
-      setDraggingPinId(null);
-      api.reorderPinnedApps(reordered).then(setConfig).catch(() => {});
-    },
-    [draggingPinId, config.pinnedApps],
-  );
+  const draggingApp = dockApps.find((a) => a.id === draggingAppId);
+
+  // Pinned order is persisted in config; open unpinned apps keep a session-only order
+  const handleDropOnApp = (targetId: string) => {
+    if (!draggingApp || draggingApp.id === targetId) return;
+    const ids = draggingApp.isPinned
+      ? config.pinnedApps.map((p) => p.id.toLowerCase())
+      : [...unpinnedOrder];
+    const fromIdx = ids.indexOf(draggingApp.id);
+    const toIdx = ids.indexOf(targetId);
+    if (fromIdx === -1 || toIdx === -1) return;
+    ids.splice(toIdx, 0, ...ids.splice(fromIdx, 1));
+    if (draggingApp.isPinned) {
+      api
+        .reorderPinnedApps(ids)
+        .then(setConfig)
+        .catch((err) => console.error("Erro ao reordenar apps:", err));
+    } else {
+      setUnpinnedOrder(ids);
+    }
+  };
 
   const throttledMasterVolume = useCallback((vol: number) => {
     setAudio((prev) =>
@@ -922,9 +928,17 @@ export default function App() {
               }}
               onHoverEnter={handleDockItemHoverEnter}
               onHoverLeave={handleDockItemHoverLeave}
-              onDragStartApp={(id) => setDraggingPinId(id)}
-              onDragEndApp={() => setDraggingPinId(null)}
-              onDropOnApp={handleDropPinned}
+              acceptDrop={draggingApp?.isPinned === app.isPinned}
+              onDragStartApp={(id) => {
+                clearHoverTimers();
+                setHoverWindow(null);
+                setDraggingAppId(id);
+              }}
+              onDragEndApp={() => {
+                setDraggingAppId(null);
+                handleAppsMouseLeave();
+              }}
+              onDropOnApp={handleDropOnApp}
             />
           ))}
         </AnimatePresence>
