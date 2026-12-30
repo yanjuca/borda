@@ -43,6 +43,7 @@ export interface BordaConfig {
   ccShowBattery: boolean;
   ccShowTelemetry: boolean;
   ccShowPower: boolean;
+  checkUpdatesOnStartup: boolean;
 }
 
 export const DEFAULT_CONFIG: BordaConfig = {
@@ -57,8 +58,8 @@ export const DEFAULT_CONFIG: BordaConfig = {
   overrideHotkeys: true,
   pinnedApps: [],
 
-  themePreset: "oled",
-  accentColor: "#f4f4f5",
+  themePreset: "abyss",
+  accentColor: "#38bdf8",
   surfaceOpacity: 1.0,
   cornerRadius: 16,
   floatingMargin: 10,
@@ -67,7 +68,7 @@ export const DEFAULT_CONFIG: BordaConfig = {
   showClockSeconds: false,
   swapBarEnds: true,
   indicatorStyle: "pill",
-  hoverPreviewDelayMs: 220,
+  hoverPreviewDelayMs: 500,
   controlCenterTabs: "compact",
   panelLayout: "auto",
   ccShowBrightness: true,
@@ -75,6 +76,7 @@ export const DEFAULT_CONFIG: BordaConfig = {
   ccShowBattery: true,
   ccShowTelemetry: true,
   ccShowPower: true,
+  checkUpdatesOnStartup: true,
 };
 
 export interface WindowInfo {
@@ -147,6 +149,15 @@ export interface NetworkState {
   txBytesPerSec: number;
   totalRxBytes: number;
   totalTxBytes: number;
+}
+
+export interface WifiNetwork {
+  ssid: string;
+  signalQuality: number;
+  secured: boolean;
+  connected: boolean;
+  hasProfile: boolean;
+  profileName: string;
 }
 
 export interface TrayItem {

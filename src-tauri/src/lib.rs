@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWin
 use win::audio::AudioState;
 use win::hit_test::{HitTestState, RectF};
 use win::media::MediaState;
-use win::network::NetworkState;
+use win::network::{NetworkState, WifiNetwork};
 use win::notifications::NotificationsState;
 use win::system::SystemOverview;
 use win::systray::TrayItem;
@@ -266,6 +266,8 @@ fn force_foreground_window(win: &tauri::WebviewWindow) {
     }
 }
 
+const WEBVIEW_BROWSER_ARGS: &str = "--process-per-site --disable-background-networking --disable-component-update --disable-sync --disable-extensions --disable-features=msEdgeSpellcheck,Translate,AutofillServerCommunication,OptimizationHints,MediaRouter --js-flags=--max-old-space-size=96";
+
 #[tauri::command]
 async fn open_settings_window(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("settings") {
@@ -285,6 +287,7 @@ async fn open_settings_window(app: AppHandle) -> Result<(), String> {
     .decorations(false)
     .transparent(false)
     .background_color(tauri::window::Color(0, 0, 0, 255))
+    .additional_browser_args(WEBVIEW_BROWSER_ARGS)
     .shadow(true)
     .center()
     .focused(true)
@@ -349,6 +352,19 @@ fn close_window(hwnd: u64) {
 #[tauri::command]
 fn launch_app(exe_path: String, args: Option<String>) -> Result<(), String> {
     win::windows::launch_app(&exe_path, args.as_deref())
+}
+
+#[tauri::command]
+fn launch_app_elevated(exe_path: String, args: Option<String>) -> Result<(), String> {
+    win::windows::launch_app_elevated(&exe_path, args.as_deref())
+}
+
+#[tauri::command]
+async fn get_window_thumbnail(hwnd: u64) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || win::windows::capture_window_thumbnail(hwnd))
+        .await
+        .ok()
+        .flatten()
 }
 
 // ── Audio Commands ───────────────────────────────────────────────────────────
@@ -442,6 +458,39 @@ fn open_network_settings() {
     win::network::open_network_settings();
 }
 
+#[tauri::command]
+async fn get_wifi_networks(trigger_scan: bool) -> Vec<WifiNetwork> {
+    tauri::async_runtime::spawn_blocking(move || win::network::get_wifi_networks(trigger_scan))
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn connect_wifi(
+    ssid: String,
+    profile_name: Option<String>,
+    password: Option<String>,
+    secured: bool,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        win::network::connect_wifi(
+            &ssid,
+            profile_name.as_deref(),
+            password.as_deref(),
+            secured,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn disconnect_wifi() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(win::network::disconnect_wifi)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 // ── System Control Center Commands ───────────────────────────────────────────
 
 #[tauri::command]
@@ -469,6 +518,16 @@ fn open_ms_settings(uri: String) {
 #[tauri::command]
 fn open_task_manager() {
     win::system::open_task_manager();
+}
+
+#[tauri::command]
+fn open_external_url(url: String) {
+    win::system::open_external_url(&url);
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 #[tauri::command]
@@ -569,12 +628,15 @@ fn start_shell_watcher(
         let mut last_taskbar_guard = Instant::now();
 
         loop {
-            // Wake every 25ms on instant WinEventHook/ShellHook notifications, or fallback every 300ms
-            std::thread::sleep(Duration::from_millis(25));
+            // Wake every 60ms on WinEventHook/ShellHook notifications; debounce rapid event bursts
+            // to max 1 scan / 100ms, with a light 1500ms periodic fallback to keep CPU near 0%.
+            std::thread::sleep(Duration::from_millis(60));
             let dirty = win::shell_hook::take_windows_dirty();
-            let periodic = last_full_scan.elapsed() >= Duration::from_millis(300);
+            let elapsed = last_full_scan.elapsed();
+            let should_scan = (dirty && elapsed >= Duration::from_millis(100))
+                || elapsed >= Duration::from_millis(1500);
 
-            if dirty || periodic {
+            if should_scan {
                 last_full_scan = Instant::now();
 
                 let (monitor, edge) = {
@@ -728,6 +790,8 @@ pub fn run() {
             focus_window,
             close_window,
             launch_app,
+            launch_app_elevated,
+            get_window_thumbnail,
             get_audio_state,
             set_master_volume,
             set_master_mute,
@@ -742,11 +806,16 @@ pub fn run() {
             clear_all_notifications,
             get_network_state,
             open_network_settings,
+            get_wifi_networks,
+            connect_wifi,
+            disconnect_wifi,
             get_system_overview,
             set_brightness,
             power_action,
             open_ms_settings,
             open_task_manager,
+            open_external_url,
+            get_app_version,
             toggle_radio,
             get_systray_items,
             click_systray_item,

@@ -1,22 +1,30 @@
 use crate::win::com::ComGuard;
 use crate::win::icons::{get_icon_for_hwnd, get_icon_for_uwp, prune_hwnd_cache};
 use crate::win::taskbar::{primary_hmonitor, MonitorBounds};
+use base64::Engine;
+use image::{ImageFormat, RgbaImage};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::io::Cursor;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::{GUID, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, MAX_PATH, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, COLORREF, HWND, LPARAM, MAX_PATH, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HMONITOR, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
@@ -32,12 +40,13 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW, ShellLink, QUNS_RUNNING_D3D_FULL_SCREEN, SIGDN_NORMALDISPLAY, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor,
-    GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
+    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW,
+    GetForegroundWindow, GetLayeredWindowAttributes, GetPropW, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, ShowWindowAsync, ASFW_ANY,
-    GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
-    WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 
 // PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5
@@ -389,6 +398,7 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
 
     let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
     let is_tool = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
     let is_app = (ex_style & WS_EX_APPWINDOW.0) != 0;
     let is_noactivate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
@@ -400,19 +410,38 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    // Standard Windows taskbar eligibility (handles apps with hidden owner like Delphi/MFC)
+    // Native Windows taskbar rule: any owned window without WS_EX_APPWINDOW is excluded
+    // (this cleanly hides Raycast, PowerToys Run, overlay popups, and hidden-owner tray hosts).
     if !is_app {
         let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
         if !owner.is_invalid() {
-            let root = GetAncestor(hwnd, GA_ROOTOWNER);
-            let last_popup = if !root.is_invalid() {
-                GetLastActivePopup(root)
-            } else {
-                HWND::default()
-            };
-            if last_popup != hwnd || IsWindowVisible(owner).as_bool() {
-                return BOOL(1);
-            }
+            return BOOL(1);
+        }
+    }
+
+    // Respect ITaskbarList::DeleteTab property set by Windows Explorer
+    let deleted_prop = wide_null("ITaskList_Deleted");
+    let prop_val = GetPropW(hwnd, PCWSTR(deleted_prop.as_ptr()));
+    if !prop_val.is_invalid() {
+        return BOOL(1);
+    }
+
+    // Ignore 0%-opacity layered overlay windows
+    if (ex_style & WS_EX_LAYERED.0) != 0 {
+        let mut color_key = COLORREF(0);
+        let mut alpha: u8 = 255;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if GetLayeredWindowAttributes(
+            hwnd,
+            Some(&mut color_key),
+            Some(&mut alpha),
+            Some(&mut flags),
+        )
+        .is_ok()
+            && (flags.0 & LWA_ALPHA.0) != 0
+            && alpha == 0
+        {
+            return BOOL(1);
         }
     }
 
@@ -450,6 +479,8 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         || lower_exe.ends_with("searchhost.exe")
         || lower_exe.ends_with("shellexperiencehost.exe")
         || lower_exe.ends_with("lockapp.exe")
+        || lower_exe.ends_with("powertoys.powerlauncher.exe")
+        || (lower_exe.ends_with("raycast.exe") && (style & WS_CAPTION.0) == 0)
     {
         return BOOL(1);
     }
@@ -674,8 +705,16 @@ pub fn close_window(hwnd_val: u64) {
 }
 
 pub fn launch_app(exe_path: &str, args: Option<&str>) -> Result<(), String> {
+    launch_app_with_verb(exe_path, args, "open")
+}
+
+pub fn launch_app_elevated(exe_path: &str, args: Option<&str>) -> Result<(), String> {
+    launch_app_with_verb(exe_path, args, "runas")
+}
+
+fn launch_app_with_verb(exe_path: &str, args: Option<&str>, verb: &str) -> Result<(), String> {
     let _com = ComGuard::init_sta();
-    let op = wide_null("open");
+    let op = wide_null(verb);
     let file = wide_null(exe_path);
     let params = wide_null(args.unwrap_or(""));
 
@@ -697,6 +736,112 @@ pub fn launch_app(exe_path: &str, args: Option<&str>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Captures a live scaled PNG thumbnail of a non-minimized window using PrintWindow (PW_RENDERFULLCONTENT).
+pub fn capture_window_thumbnail(hwnd_val: u64) -> Option<String> {
+    unsafe {
+        let hwnd = HWND(hwnd_val as usize as *mut std::ffi::c_void);
+        if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+        let src_w = (rect.right - rect.left).max(0);
+        let src_h = (rect.bottom - rect.top).max(0);
+        if src_w < 32 || src_h < 32 || src_w > 8192 || src_h > 8192 {
+            return None;
+        }
+
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        }
+
+        let hbmp = CreateCompatibleBitmap(screen_dc, src_w, src_h);
+        if hbmp.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        }
+
+        let old_obj = SelectObject(mem_dc, hbmp);
+        // PW_RENDERFULLCONTENT (2) captures hardware-accelerated Chromium/DWM/WinUI windows
+        let mut ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
+        if !ok {
+            ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+        }
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: src_w,
+                biHeight: -src_h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut pixels = vec![0u8; (src_w as usize) * (src_h as usize) * 4];
+        let lines = if ok {
+            GetDIBits(
+                mem_dc,
+                hbmp,
+                0,
+                src_h as u32,
+                Some(pixels.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+
+        SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+
+        if lines == 0 {
+            return None;
+        }
+
+        // Convert BGRA -> opaque RGBA
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+
+        let full_img = RgbaImage::from_raw(src_w as u32, src_h as u32, pixels)?;
+        let max_w: f32 = 240.0;
+        let max_h: f32 = 144.0;
+        let ratio = (max_w / src_w as f32).min(max_h / src_h as f32).min(1.0);
+        let dst_w = ((src_w as f32) * ratio).round().max(1.0) as u32;
+        let dst_h = ((src_h as f32) * ratio).round().max(1.0) as u32;
+
+        let resized = image::imageops::resize(
+            &full_img,
+            dst_w,
+            dst_h,
+            image::imageops::FilterType::Triangle,
+        );
+
+        let mut buf = Cursor::new(Vec::new());
+        resized.write_to(&mut buf, ImageFormat::Png).ok()?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+        Some(format!("data:image/png;base64,{}", encoded))
+    }
 }
 
 pub fn resolve_shortcut(lnk_path: &Path) -> Option<(String, Option<String>)> {

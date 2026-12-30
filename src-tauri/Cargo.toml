@@ -1,6 +1,6 @@
 [package]
 name = "borda"
-version = "0.1.1"
+version = "0.2.0"
 description = "Borda — Substituto compacto, tátil e elástico da barra de tarefas do Windows"
 authors = ["Yan Jucá"]
 edition = "2021"
@@ -42,9 +42,11 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio_Endpoints",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
