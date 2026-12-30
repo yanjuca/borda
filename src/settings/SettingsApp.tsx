@@ -1,29 +1,32 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  AppWindow,
   ArrowCounterClockwise,
-  ArrowDown,
   ArrowLineDown,
   ArrowLineLeft,
   ArrowLineRight,
   ArrowLineUp,
-  ArrowUp,
+  ArrowSquareOut,
+  ArrowsClockwise,
   Check,
   Clock,
+  DownloadSimple,
   Info,
   Minus,
   Palette,
   Power,
-  PushPin,
   Sliders,
   SlidersHorizontal,
   Stack,
-  Trash,
   X,
 } from "@phosphor-icons/react";
 import { api } from "../api";
+import { AbyssBackdrop } from "../components/AbyssBackdrop";
 import { ACCENT_SWATCHES, THEME_PRESETS, applyThemeCssVars } from "../theme";
+import {
+  checkForBordaUpdate,
+  type UpdateCheckResult,
+} from "../utils/updates";
 import {
   DEFAULT_CONFIG,
   type BarMode,
@@ -37,7 +40,6 @@ type SectionId =
   | "appearance"
   | "bar"
   | "control-center"
-  | "pins"
   | "about";
 
 const SECTIONS: {
@@ -66,11 +68,6 @@ const SECTIONS: {
     renderIcon: (a) => (
       <SlidersHorizontal size={16} weight={a ? "fill" : "regular"} />
     ),
-  },
-  {
-    id: "pins",
-    label: "Apps Fixados",
-    renderIcon: (a) => <PushPin size={16} weight={a ? "fill" : "regular"} />,
   },
   {
     id: "about",
@@ -172,10 +169,30 @@ export const SettingsApp: React.FC = () => {
   const [config, setConfig] = useState<BordaConfig>(DEFAULT_CONFIG);
   const [activeSection, setActiveSection] = useState<SectionId>("general");
   const [configPath, setConfigPath] = useState<string>("");
+  const [appVersion, setAppVersion] = useState<string>("0.1.1");
   const [savedPulse, setSavedPulse] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(
+    null,
+  );
 
   const saveTimerRef = useRef<number | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
+
+  const handleCheckUpdate = useCallback(
+    async (ver?: string) => {
+      setCheckingUpdate(true);
+      try {
+        const current =
+          ver ?? (await api.getAppVersion().catch(() => appVersion));
+        const res = await checkForBordaUpdate(current);
+        setUpdateResult(res);
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [appVersion],
+  );
 
   useEffect(() => {
     document.body.style.background = "rgb(var(--borda-surface-rgb))";
@@ -192,7 +209,22 @@ export const SettingsApp: React.FC = () => {
 
       api
         .getConfig()
-        .then((cfg) => mounted && setConfig(cfg))
+        .then((cfg) => {
+          if (!mounted) return;
+          setConfig(cfg);
+          api
+            .getAppVersion()
+            .then((ver) => {
+              if (!mounted) return;
+              setAppVersion(ver);
+              if (cfg.checkUpdatesOnStartup) {
+                checkForBordaUpdate(ver)
+                  .then((res) => mounted && setUpdateResult(res))
+                  .catch(() => {});
+              }
+            })
+            .catch(() => {});
+        })
         .catch(() => {});
       api
         .getConfigPath()
@@ -253,39 +285,15 @@ export const SettingsApp: React.FC = () => {
     [flashSaved],
   );
 
-  const movePin = (index: number, delta: -1 | 1) => {
-    const target = index + delta;
-    if (target < 0 || target >= config.pinnedApps.length) return;
-    const ids = config.pinnedApps.map((p) => p.id);
-    const [item] = ids.splice(index, 1);
-    ids.splice(target, 0, item);
-    api
-      .reorderPinnedApps(ids)
-      .then((saved) => {
-        setConfig(saved);
-        flashSaved();
-      })
-      .catch(() => {});
-  };
-
-  const removePin = (id: string) => {
-    api
-      .unpinApp(id)
-      .then((saved) => {
-        setConfig(saved);
-        flashSaved();
-      })
-      .catch(() => {});
-  };
-
   return (
     <div
       style={{
         background: "rgb(var(--borda-surface-rgb))",
         border: "1px solid var(--borda-border)",
       }}
-      className="w-full h-full flex flex-col text-zinc-100 select-none overflow-hidden"
+      className="relative borda-abyss-bg w-full h-full flex flex-col text-zinc-100 select-none overflow-hidden"
     >
+      <AbyssBackdrop />
       {/* ── Custom Draggable Titlebar ── */}
       <div
         data-tauri-drag-region
@@ -533,12 +541,12 @@ export const SettingsApp: React.FC = () => {
                 </div>
 
                 <SliderCard
-                  label="Atraso da lista de janelas no hover"
-                  desc="Tempo com o mouse sobre um app agrupado antes de abrir a lista"
+                  label="Atraso das miniaturas no hover"
+                  desc="Tempo com o mouse sobre um app agrupado antes de exibir as prévias"
                   valueLabel={`${config.hoverPreviewDelayMs} ms`}
-                  min={80}
-                  max={600}
-                  step={20}
+                  min={150}
+                  max={1000}
+                  step={25}
                   value={config.hoverPreviewDelayMs}
                   onChange={(v) => update({ hoverPreviewDelayMs: v }, true)}
                 />
@@ -887,83 +895,6 @@ export const SettingsApp: React.FC = () => {
               </>
             )}
 
-            {activeSection === "pins" && (
-              <>
-                <div>
-                  <h1 className="font-display text-[30px] leading-none text-white">
-                    Apps Fixados
-                  </h1>
-                  <p className="text-[12.5px] text-zinc-400 mt-1.5">
-                    Reordene ou remova os aplicativos fixados na sua barra.
-                  </p>
-                </div>
-
-                {config.pinnedApps.length === 0 ? (
-                  <div className="borda-card rounded-2xl p-6 text-center text-[13px] text-zinc-500">
-                    Nenhum aplicativo fixado ainda.
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-2">
-                    {config.pinnedApps.map((pin, idx) => (
-                      <div
-                        key={pin.id}
-                        className="borda-card rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-3"
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          {pin.iconDataUrl ? (
-                            <img
-                              src={pin.iconDataUrl}
-                              alt={pin.name}
-                              className="w-7 h-7 aspect-square object-contain shrink-0"
-                            />
-                          ) : (
-                            <AppWindow size={22} className="text-zinc-400 shrink-0" />
-                          )}
-                          <div className="min-w-0">
-                            <div className="text-[13px] font-medium text-white truncate">
-                              {pin.name}
-                            </div>
-                            <div className="text-[11px] text-zinc-500 truncate">
-                              {pin.exePath}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => movePin(idx, -1)}
-                            title="Mover para cima"
-                            className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/[0.06] disabled:opacity-25 disabled:pointer-events-none cursor-pointer transition-colors"
-                          >
-                            <ArrowUp size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === config.pinnedApps.length - 1}
-                            onClick={() => movePin(idx, 1)}
-                            title="Mover para baixo"
-                            className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/[0.06] disabled:opacity-25 disabled:pointer-events-none cursor-pointer transition-colors"
-                          >
-                            <ArrowDown size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => removePin(pin.id)}
-                            title="Desafixar"
-                            className="p-1.5 rounded-lg text-zinc-400 hover:text-red-300 hover:bg-red-500/20 cursor-pointer transition-colors"
-                          >
-                            <Trash size={14} />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
-
             {activeSection === "about" && (
               <>
                 <div>
@@ -971,25 +902,107 @@ export const SettingsApp: React.FC = () => {
                     Sistema e Sobre
                   </h1>
                   <p className="text-[12.5px] text-zinc-400 mt-1.5">
-                    Informações do Borda, caminho do arquivo de configuração e
-                    restauração segura do Windows.
+                    Atualizações do Borda, arquivo de configuração e restauração
+                    segura da taskbar do Windows.
                   </p>
                 </div>
 
                 <div className="borda-card rounded-2xl p-4 flex flex-col gap-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-3">
                     <div>
                       <div className="font-display text-[22px] leading-none text-white">
                         Borda Shell
                       </div>
-                      <div className="text-[12px] text-zinc-500 mt-1">
-                        v0.1.1 · Tauri v2 + Rust Win32 + React
+                      <div className="text-[12px] text-zinc-500 mt-1 tabular-nums">
+                        v{appVersion} · Tauri v2 + Rust Win32 + React
                       </div>
                     </div>
-                    <span className="text-[11px] px-2.5 py-1 rounded-full borda-accent-tile font-medium">
-                      Windows 10/11
-                    </span>
+
+                    <button
+                      type="button"
+                      disabled={checkingUpdate}
+                      onClick={() => handleCheckUpdate(appVersion)}
+                      className="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] flex items-center gap-2 text-[12px] font-medium text-zinc-100 cursor-pointer disabled:opacity-50 transition-colors shrink-0"
+                    >
+                      <ArrowsClockwise
+                        size={14}
+                        weight="bold"
+                        className={checkingUpdate ? "animate-spin" : ""}
+                      />
+                      <span>
+                        {checkingUpdate
+                          ? "Verificando..."
+                          : "Verificar atualizações"}
+                      </span>
+                    </button>
                   </div>
+
+                  {updateResult && (
+                    <div
+                      className={`px-3 py-2.5 rounded-xl border text-[12px] flex flex-col gap-2 ${
+                        updateResult.status === "update-available"
+                          ? "borda-accent-tile"
+                          : updateResult.status === "error"
+                            ? "bg-amber-500/10 border-amber-400/25 text-amber-200"
+                            : "bg-black/60 border-[#19191e] text-zinc-300"
+                      }`}
+                    >
+                      {updateResult.status === "update-available" ? (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-white">
+                              Nova versão disponível: v{updateResult.latestVersion}
+                            </span>
+                            <span className="text-[11px] text-zinc-400 tabular-nums">
+                              Atual: v{updateResult.currentVersion}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                api
+                                  .openExternalUrl(
+                                    updateResult.setupDownloadUrl ??
+                                      updateResult.releaseUrl,
+                                  )
+                                  .catch(() => {})
+                              }
+                              className="px-3 py-1.5 rounded-lg borda-accent-solid flex items-center gap-1.5 text-[11.5px] font-semibold cursor-pointer"
+                            >
+                              <DownloadSimple size={14} weight="bold" />
+                              <span>Baixar instalador</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                api
+                                  .openExternalUrl(updateResult.releaseUrl)
+                                  .catch(() => {})
+                              }
+                              className="px-2.5 py-1.5 rounded-lg text-[11.5px] text-zinc-300 hover:text-white flex items-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <span>Ver release</span>
+                              <ArrowSquareOut size={13} weight="bold" />
+                            </button>
+                          </div>
+                        </>
+                      ) : updateResult.status === "error" ? (
+                        <span>
+                          Não foi possível verificar atualizações (
+                          {updateResult.errorMessage ?? "erro de rede"}).
+                        </span>
+                      ) : (
+                        <span className="flex items-center gap-1.5">
+                          <Check size={14} weight="bold" className="text-emerald-400" />
+                          <span>
+                            Você já está usando a versão mais recente (v
+                            {updateResult.currentVersion}).
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   {configPath && (
                     <div className="px-3 py-2 rounded-xl bg-black border border-[#19191e] text-[11.5px] text-zinc-300 font-mono break-all">
@@ -997,6 +1010,13 @@ export const SettingsApp: React.FC = () => {
                     </div>
                   )}
                 </div>
+
+                <ToggleCard
+                  label="Verificar atualizações ao iniciar"
+                  desc="Checa silenciosamente novos releases no GitHub sempre que o Borda iniciar com o Windows"
+                  checked={config.checkUpdatesOnStartup}
+                  onChange={(v) => update({ checkUpdatesOnStartup: v })}
+                />
 
                 <div className="grid grid-cols-2 gap-3">
                   <button

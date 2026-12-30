@@ -30,6 +30,13 @@ pub struct VisibilityPayload {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DragHoverPayload {
+    pub x: f64,
+    pub y: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct HitTestState {
     pub borda_hwnd: isize,
@@ -82,8 +89,8 @@ pub fn set_click_through(app: &AppHandle, ignore_cursor: bool) {
 }
 
 pub fn compute_canvas_for_edge(edge: Edge, monitor: &MonitorBounds) -> (i32, i32, i32, i32) {
-    let vertical_depth = (650.0 * monitor.scale_factor).round() as i32;
-    let horizontal_depth = (640.0 * monitor.scale_factor).round() as i32;
+    let vertical_depth = (540.0 * monitor.scale_factor).round() as i32;
+    let horizontal_depth = (530.0 * monitor.scale_factor).round() as i32;
     match edge {
         Edge::Top => (
             monitor.x,
@@ -163,22 +170,28 @@ pub fn start_hit_test_loop(app: AppHandle, state: Arc<Mutex<HitTestState>>) {
         let mut was_mouse_down = false;
         let mut was_esc_down = false;
         let mut dragging_inside = false;
+        let mut tick_count: u32 = 0;
+
+        // External file/object drag-hover-to-focus (native Windows taskbar behavior)
+        let mut ext_drag_hover_since: Option<Instant> = None;
+        let mut ext_drag_anchor: (f64, f64) = (0.0, 0.0);
+        let mut ext_drag_last_fired: Option<Instant> = None;
 
         // Start fully click-through so desktop is immediately clickable until cursor enters pill
         set_click_through(&app, true);
 
         loop {
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(24));
+            tick_count = tick_count.wrapping_add(1);
 
             let mut pt = POINT::default();
             if unsafe { GetCursorPos(&mut pt).is_err() } {
                 continue;
             }
 
-            let mouse_down = unsafe {
-                (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
-                    || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
-            };
+            let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            let rbutton_down = unsafe { (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            let mouse_down = lbutton_down || rbutton_down;
             let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
 
             let just_clicked = mouse_down && !was_mouse_down;
@@ -188,10 +201,13 @@ pub fn start_hit_test_loop(app: AppHandle, state: Arc<Mutex<HitTestState>>) {
 
             if !mouse_down {
                 dragging_inside = false;
+                ext_drag_hover_since = None;
+                ext_drag_last_fired = None;
             }
 
             let mut emit_vis: Option<VisibilityPayload> = None;
             let mut emit_dismiss = false;
+            let mut emit_drag_hover: Option<DragHoverPayload> = None;
             let mut apply_ct: Option<bool> = None;
 
             {
@@ -199,13 +215,10 @@ pub fn start_hit_test_loop(app: AppHandle, state: Arc<Mutex<HitTestState>>) {
                 let mon = st.monitor;
                 let scale = mon.scale_factor.max(0.5);
 
-                // Always verify live window bounds against desired canvas bounds:
-                // Windows SPI_SETWORKAREA / AppBar updates can shove top-level windows up
-                // into the work area; snap immediately back to the true monitor edge AND
-                // compute hit-testing from the real HWND rect so click-through can never drift!
+                // Periodically self-heal HWND bounds against Windows SPI_SETWORKAREA pushes (~every 240ms)
                 let mut actual_x = st.canvas_x;
                 let mut actual_y = st.canvas_y;
-                if st.borda_hwnd != 0 {
+                if st.borda_hwnd != 0 && (tick_count % 10 == 0) {
                     let hwnd = HWND(st.borda_hwnd as *mut std::ffi::c_void);
                     let mut wr = RECT::default();
                     if unsafe { GetWindowRect(hwnd, &mut wr).is_ok() } {
@@ -251,9 +264,33 @@ pub fn start_hit_test_loop(app: AppHandle, state: Arc<Mutex<HitTestState>>) {
                         && local_y <= r.y + r.height + click_pad
                 });
 
-                // Keep pointer capture intact while dragging a slider or pinned app!
+                // Keep pointer capture intact while dragging a slider or dock item!
                 if just_clicked && inside_click && st.currently_visible {
                     dragging_inside = true;
+                }
+
+                // External drag (user holding LBUTTON from another app, e.g. dragging a file over Borda)
+                let external_drag = lbutton_down && !dragging_inside;
+                if external_drag && inside_click && st.currently_visible {
+                    let moved_far = (local_x - ext_drag_anchor.0).abs() > 14.0
+                        || (local_y - ext_drag_anchor.1).abs() > 14.0;
+                    if ext_drag_hover_since.is_none() || moved_far {
+                        ext_drag_hover_since = Some(Instant::now());
+                        ext_drag_anchor = (local_x, local_y);
+                    } else if let Some(since) = ext_drag_hover_since {
+                        let cooldown_ok = ext_drag_last_fired
+                            .map(|t| t.elapsed() >= Duration::from_millis(650))
+                            .unwrap_or(true);
+                        if since.elapsed() >= Duration::from_millis(420) && cooldown_ok {
+                            ext_drag_last_fired = Some(Instant::now());
+                            emit_drag_hover = Some(DragHoverPayload {
+                                x: local_x,
+                                y: local_y,
+                            });
+                        }
+                    }
+                } else {
+                    ext_drag_hover_since = None;
                 }
 
                 let hover_pad = 18.0;
@@ -342,8 +379,9 @@ pub fn start_hit_test_loop(app: AppHandle, state: Arc<Mutex<HitTestState>>) {
                     });
                 }
 
+                // Stay click-through during external OS drags so Windows OLE drag-and-drop never cancels!
                 let desired_click_through =
-                    !st.currently_visible || (!inside_click && !dragging_inside);
+                    !st.currently_visible || external_drag || (!inside_click && !dragging_inside);
                 if desired_click_through != st.click_through {
                     st.click_through = desired_click_through;
                     apply_ct = Some(desired_click_through);
@@ -352,6 +390,9 @@ pub fn start_hit_test_loop(app: AppHandle, state: Arc<Mutex<HitTestState>>) {
 
             if let Some(ct) = apply_ct {
                 set_click_through(&app, ct);
+            }
+            if let Some(payload) = emit_drag_hover {
+                let _ = app.emit("borda://external-drag-hover", payload);
             }
             if emit_dismiss {
                 let _ = app.emit("borda://dismiss", ());

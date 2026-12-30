@@ -11,6 +11,7 @@ import type {
   SystemOverview,
   TrayItem,
   VisibilityPayload,
+  WifiNetwork,
   WindowSnapshot,
 } from "./types";
 
@@ -42,6 +43,10 @@ export const api = {
   closeWindow: (hwnd: number) => invoke<void>("close_window", { hwnd }),
   launchApp: (exePath: string, args?: string | null) =>
     invoke<void>("launch_app", { exePath, args: args ?? null }),
+  launchAppElevated: (exePath: string, args?: string | null) =>
+    invoke<void>("launch_app_elevated", { exePath, args: args ?? null }),
+  getWindowThumbnail: (hwnd: number) =>
+    invoke<string | null>("get_window_thumbnail", { hwnd }),
 
   // Audio
   getAudioState: () => invoke<AudioState>("get_audio_state"),
@@ -87,6 +92,21 @@ export const api = {
   // Network
   getNetworkState: () => invoke<NetworkState>("get_network_state"),
   openNetworkSettings: () => invoke<void>("open_network_settings"),
+  getWifiNetworks: (triggerScan = false) =>
+    invoke<WifiNetwork[]>("get_wifi_networks", { triggerScan }),
+  connectWifi: (
+    ssid: string,
+    profileName: string | null,
+    password: string | null,
+    secured: boolean,
+  ) =>
+    invoke<void>("connect_wifi", {
+      ssid,
+      profileName,
+      password,
+      secured,
+    }),
+  disconnectWifi: () => invoke<void>("disconnect_wifi"),
 
   // System Control Center
   getSystemOverview: () => invoke<SystemOverview>("get_system_overview"),
@@ -95,6 +115,8 @@ export const api = {
     invoke<void>("power_action", { action }),
   openMsSettings: (uri: string) => invoke<void>("open_ms_settings", { uri }),
   openTaskManager: () => invoke<void>("open_task_manager"),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+  getAppVersion: () => invoke<string>("get_app_version"),
   toggleRadio: (kind: "wifi" | "bluetooth") =>
     invoke<boolean>("toggle_radio", { kind }),
 
@@ -136,4 +158,10 @@ export const api = {
     listen<TrayItem[]>("borda://tray", (e) => cb(e.payload)),
   onHotkey: (cb: (payload: HotkeyPayload) => void): Promise<UnlistenFn> =>
     listen<HotkeyPayload>("borda://hotkey", (e) => cb(e.payload)),
+  onExternalDragHover: (
+    cb: (payload: { x: number; y: number }) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ x: number; y: number }>("borda://external-drag-hover", (e) =>
+      cb(e.payload),
+    ),
 };

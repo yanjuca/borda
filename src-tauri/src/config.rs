@@ -72,6 +72,7 @@ pub struct BordaConfig {
     pub cc_show_battery: bool,
     pub cc_show_telemetry: bool,
     pub cc_show_power: bool,
+    pub check_updates_on_startup: bool,
 }
 
 impl Default for BordaConfig {
@@ -88,8 +89,8 @@ impl Default for BordaConfig {
             override_hotkeys: true,
             pinned_apps: Vec::new(),
 
-            theme_preset: "oled".to_string(),
-            accent_color: "#f4f4f5".to_string(),
+            theme_preset: "abyss".to_string(),
+            accent_color: "#38bdf8".to_string(),
             surface_opacity: 1.0,
             corner_radius: 16,
             floating_margin: 10,
@@ -98,7 +99,7 @@ impl Default for BordaConfig {
             show_clock_seconds: false,
             swap_bar_ends: true,
             indicator_style: "pill".to_string(),
-            hover_preview_delay_ms: 220,
+            hover_preview_delay_ms: 500,
             control_center_tabs: "compact".to_string(),
             panel_layout: "auto".to_string(),
             cc_show_brightness: true,
@@ -106,6 +107,7 @@ impl Default for BordaConfig {
             cc_show_battery: true,
             cc_show_telemetry: true,
             cc_show_power: true,
+            check_updates_on_startup: true,
         }
     }
 }

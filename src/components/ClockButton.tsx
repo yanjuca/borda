@@ -43,22 +43,26 @@ export const ClockButton: React.FC<ClockButtonProps> = React.memo(
         type="button"
         onClick={onClick}
         aria-label="Abrir notificações e calendário"
-        className={`flex items-center justify-center rounded-xl transition-colors cursor-pointer shrink-0 ${
+        className={`flex items-center justify-center rounded-xl transition-all duration-200 cursor-pointer shrink-0 ${
           isVertical
             ? "flex-col leading-none py-1.5 px-1.5 gap-0.5 min-w-[38px]"
             : "flex-row gap-2 px-2.5 h-8"
         } ${
           isActive
-            ? "text-white opacity-100"
-            : "text-zinc-300 hover:text-white"
+            ? "text-white [text-shadow:0_0_12px_rgba(var(--borda-accent-rgb),0.55)]"
+            : "text-zinc-400 hover:text-white"
         }`}
       >
         {isVertical ? (
           <>
-            <span className="font-display font-medium text-[14px] leading-none text-white tabular-nums">
+            <span
+              className={`font-display text-[14px] leading-none tabular-nums transition-all ${
+                isActive ? "font-semibold text-white" : "font-medium"
+              }`}
+            >
               {hoursStr}
             </span>
-            <span className="font-display font-medium text-[13px] leading-none text-zinc-400 tabular-nums">
+            <span className="font-display font-medium text-[13px] leading-none text-zinc-500 tabular-nums">
               {minsStr}
             </span>
             {showDate && (
@@ -69,7 +73,11 @@ export const ClockButton: React.FC<ClockButtonProps> = React.memo(
           </>
         ) : (
           <>
-            <span className="font-display font-medium text-[15.5px] leading-none text-white tabular-nums">
+            <span
+              className={`font-display text-[15.5px] leading-none tabular-nums transition-all ${
+                isActive ? "font-semibold text-white" : "font-medium"
+              }`}
+            >
               {hoursStr}:{minsStr}
               {showSeconds && (
                 <span className="text-zinc-500">:{secsStr}</span>

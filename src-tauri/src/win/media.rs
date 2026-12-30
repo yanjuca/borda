@@ -8,6 +8,10 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Storage::Streams::{Buffer, InputStreamOptions};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -230,9 +234,36 @@ pub fn get_media_state() -> MediaState {
     run_winrt_mta(1200, query_media_state_mta).unwrap_or_default()
 }
 
+fn send_media_vk(vk: VIRTUAL_KEY) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 pub fn media_command(cmd: &str) -> Result<(), String> {
     let cmd_owned = cmd.to_string();
-    run_winrt_mta(1200, move || {
+    let res = run_winrt_mta(1200, move || {
         let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .map_err(|e| e.to_string())?
             .get()
@@ -249,17 +280,79 @@ pub fn media_command(cmd: &str) -> Result<(), String> {
 
         match cmd_owned.as_str() {
             "play_pause" => {
-                let _ = session.TryTogglePlayPauseAsync().and_then(|op| op.get());
+                // Explicit TryPauseAsync / TryPlayAsync first: Spotify & Chromium often ignore TryTogglePlayPauseAsync!
+                let is_playing = session
+                    .GetPlaybackInfo()
+                    .ok()
+                    .and_then(|p| p.PlaybackStatus().ok())
+                    .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    .unwrap_or(false);
+
+                let explicit_ok = if is_playing {
+                    session
+                        .TryPauseAsync()
+                        .and_then(|op| op.get())
+                        .unwrap_or(false)
+                } else {
+                    session
+                        .TryPlayAsync()
+                        .and_then(|op| op.get())
+                        .unwrap_or(false)
+                };
+
+                if !explicit_ok {
+                    let toggle_ok = session
+                        .TryTogglePlayPauseAsync()
+                        .and_then(|op| op.get())
+                        .unwrap_or(false);
+                    if !toggle_ok {
+                        send_media_vk(VK_MEDIA_PLAY_PAUSE);
+                    }
+                }
             }
             "next" => {
-                let _ = session.TrySkipNextAsync().and_then(|op| op.get());
+                let ok = session
+                    .TrySkipNextAsync()
+                    .and_then(|op| op.get())
+                    .unwrap_or(false);
+                if !ok {
+                    send_media_vk(VK_MEDIA_NEXT_TRACK);
+                }
             }
             "previous" => {
-                let _ = session.TrySkipPreviousAsync().and_then(|op| op.get());
+                let ok = session
+                    .TrySkipPreviousAsync()
+                    .and_then(|op| op.get())
+                    .unwrap_or(false);
+                if !ok {
+                    send_media_vk(VK_MEDIA_PREV_TRACK);
+                }
             }
             _ => return Err(format!("Comando de mídia desconhecido: {}", cmd_owned)),
         }
         Ok(())
-    })
-    .unwrap_or_else(|| Err("Tempo esgotado no controle de mídia".to_string()))
+    });
+
+    match res {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => {
+            // Hardware media key fallback if WinRT session vanished
+            match cmd {
+                "play_pause" => {
+                    send_media_vk(VK_MEDIA_PLAY_PAUSE);
+                    Ok(())
+                }
+                "next" => {
+                    send_media_vk(VK_MEDIA_NEXT_TRACK);
+                    Ok(())
+                }
+                "previous" => {
+                    send_media_vk(VK_MEDIA_PREV_TRACK);
+                    Ok(())
+                }
+                _ => Err(e),
+            }
+        }
+        None => Err("Tempo esgotado no controle de mídia".to_string()),
+    }
 }

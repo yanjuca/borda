@@ -616,6 +616,25 @@ pub fn open_task_manager() {
     }
 }
 
+pub fn open_external_url(url: &str) {
+    // Allowlist strictly official Borda GitHub URLs
+    if !url.starts_with("https://github.com/yanjuca/borda") {
+        return;
+    }
+    let op = wide_null("open");
+    let target = wide_null(url);
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 pub fn power_action(action: &str) -> Result<(), String> {
     match action {
         "lock" => {
