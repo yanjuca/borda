@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AppWindow,
@@ -17,6 +17,7 @@ import {
   Headphones,
   Lightning,
   Lock,
+  LockSimple,
   Memory,
   Moon,
   Network,
@@ -32,9 +33,13 @@ import {
   SpeakerSlash,
   Sun,
   WifiHigh,
+  WifiLow,
+  WifiMedium,
   WifiSlash,
   X,
 } from "@phosphor-icons/react";
+import { api } from "../../api";
+import { AbyssBackdrop } from "../AbyssBackdrop";
 import type {
   AudioState,
   BordaConfig,
@@ -42,6 +47,7 @@ import type {
   NetworkState,
   SystemOverview,
   TrayItem,
+  WifiNetwork,
 } from "../../types";
 
 const EASE_BORDA = [0.02, 0.72, 0.15, 0.99] as const;
@@ -96,74 +102,6 @@ function formatSpeed(mbps: number): string {
   return `${mbps} Mbps`;
 }
 
-function formatUptime(totalSec: number): string {
-  const days = Math.floor(totalSec / 86400);
-  const hours = Math.floor((totalSec % 86400) / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  return `${mins}m`;
-}
-
-/** Isolated 1-second typographic hero clock so sliders & media never re-render every second. */
-const HeroClock: React.FC<{
-  clock24h: boolean;
-  userName?: string;
-  uptimeSeconds?: number;
-}> = React.memo(({ clock24h, userName, uptimeSeconds }) => {
-  const [now, setNow] = useState(() => new Date());
-
-  useEffect(() => {
-    const id = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
-  const rawHours = now.getHours();
-  const displayHours = clock24h ? rawHours : rawHours % 12 || 12;
-  const hh = displayHours.toString().padStart(2, "0");
-  const mm = now.getMinutes().toString().padStart(2, "0");
-
-  const rawDateShort = now
-    .toLocaleDateString("pt-BR", {
-      weekday: "short",
-      day: "numeric",
-      month: "short",
-    })
-    .replace(/\./g, "")
-    .replace(/\s+de\s+/gi, " ");
-  const dateShort =
-    rawDateShort.charAt(0).toUpperCase() + rawDateShort.slice(1);
-
-  return (
-    <div className="flex items-center justify-between gap-3">
-      <div className="font-display font-medium text-[36px] leading-[0.95] text-white tabular-nums tracking-[-0.03em] shrink-0">
-        {hh}:{mm}
-      </div>
-      <div className="flex flex-col items-end text-right min-w-0">
-        <div className="text-[12px] font-medium text-zinc-200 leading-tight truncate max-w-full">
-          {dateShort}
-        </div>
-        {(userName || uptimeSeconds !== undefined) && (
-          <div className="text-[10.5px] text-zinc-500 mt-1 tabular-nums truncate max-w-full">
-            {userName}
-            {userName && uptimeSeconds !== undefined && " · "}
-            {uptimeSeconds !== undefined && formatUptime(uptimeSeconds)}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-});
-
-/**
- * Editorial TimeSpot-inspired OLED vertical Control Center:
- * - Zero nested boxes / zero divider lines — clean rhythm & pure black/white inversion
- * - Typographic Instrument Serif hero clock + collapsible flat media player
- * - Inverted white/black Wi-Fi & Bluetooth split-action toggles (icon toggles radio, body expands inline)
- * - Borderless full-width Volume (+ inline mixer) & Brightness sliders
- * - Single-line tabular telemetry strip (CPU · RAM · Net · Battery)
- * - Footer with loose bold Phosphor icons (no box/hover backgrounds): Tray chevron | Settings · Power · Close
- */
 /**
  * Zero-step collapsible drawer: spacing lives INSIDE the animated height container
  * so collapsing to height 0 leaves 0px behind (eliminating flex-gap unmount jumps).
@@ -236,6 +174,89 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
     null | "wifi" | "bluetooth"
   >(null);
   const [hoveredTrayLabel, setHoveredTrayLabel] = useState<string | null>(null);
+  const [wifiNetworks, setWifiNetworks] = useState<WifiNetwork[]>([]);
+  const [scanningWifi, setScanningWifi] = useState(false);
+  const [connectingSsid, setConnectingSsid] = useState<string | null>(null);
+  const [wifiError, setWifiError] = useState<string | null>(null);
+
+  const loadWifiNetworks = useCallback((triggerScan: boolean) => {
+    setScanningWifi(true);
+    setWifiError(null);
+    api
+      .getWifiNetworks(triggerScan)
+      .then((list) => setWifiNetworks(list))
+      .catch(() => {})
+      .finally(() => setScanningWifi(false));
+
+    if (triggerScan) {
+      window.setTimeout(() => {
+        api
+          .getWifiNetworks(false)
+          .then((list) => setWifiNetworks(list))
+          .catch(() => {});
+      }, 1800);
+    }
+  }, []);
+
+  // Load current Wi-Fi SSID on mount & rescan whenever Wi-Fi drawer opens
+  useEffect(() => {
+    api
+      .getWifiNetworks(false)
+      .then(setWifiNetworks)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (drawer === "wifi") {
+      loadWifiNetworks(true);
+    }
+  }, [drawer, loadWifiNetworks]);
+
+  const handleWifiSelect = (net: WifiNetwork) => {
+    setWifiError(null);
+    if (net.connected) {
+      setConnectingSsid(net.ssid);
+      api
+        .disconnectWifi()
+        .then(() => {
+          window.setTimeout(() => loadWifiNetworks(false), 600);
+        })
+        .catch((err) =>
+          setWifiError(typeof err === "string" ? err : "Falha ao desconectar"),
+        )
+        .finally(() => {
+          window.setTimeout(() => setConnectingSsid(null), 650);
+        });
+      return;
+    }
+
+    // New secured network without a saved Windows profile -> open native Wi-Fi flyout/settings for password entry
+    if (net.secured && !net.hasProfile) {
+      onOpenMsSettings("ms-settings:network-wifi");
+      return;
+    }
+
+    setConnectingSsid(net.ssid);
+    api
+      .connectWifi(
+        net.ssid,
+        net.hasProfile ? net.profileName || net.ssid : null,
+        null,
+        net.secured,
+      )
+      .then(() => {
+        window.setTimeout(() => loadWifiNetworks(false), 1200);
+        window.setTimeout(() => loadWifiNetworks(false), 3000);
+      })
+      .catch((err) =>
+        setWifiError(typeof err === "string" ? err : "Falha ao conectar"),
+      )
+      .finally(() => {
+        window.setTimeout(() => setConnectingSsid(null), 1300);
+      });
+  };
+
+  const connectedWifiSsid = wifiNetworks.find((n) => n.connected)?.ssid;
 
   const toggleDrawer = (target: Exclude<ExpandedDrawer, null>) => {
     setConfirmPower(null);
@@ -285,16 +306,10 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
   const telemetry = system?.telemetry;
 
   return (
-    <div className="w-[344px] max-w-[calc(100vw-32px)] px-4 pt-4 pb-3.5 flex flex-col">
-      {/* ── 1. Typographic Hero (Instrument Serif Clock + Date · Host · Uptime) ── */}
-      <HeroClock
-        clock24h={config.clock24h}
-        userName={telemetry?.userName}
-        uptimeSeconds={telemetry?.uptimeSeconds}
-      />
-
-      {/* ── 2. Flat Media Player (collapses cleanly with 0px gap jump) ── */}
-      <CollapsibleDrawer open={Boolean(media?.available)} spacingClass="pt-4">
+    <div className="relative borda-abyss-bg rounded-[inherit] w-[344px] max-w-[calc(100vw-32px)] px-4 pt-4 pb-3.5 flex flex-col">
+      <AbyssBackdrop weldEdge={config.edge} />
+      {/* ── 1. Flat Media Player right at the top (collapses cleanly with 0px gap jump) ── */}
+      <CollapsibleDrawer open={Boolean(media?.available)} spacingClass="pb-4">
         {media && (
           <div className="flex items-center gap-3">
             {media.thumbnailDataUrl && (
@@ -326,10 +341,9 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
               </button>
               <button
                 type="button"
-                disabled={!media.canPlayPause}
                 onClick={() => onMediaCommand("play_pause")}
                 aria-label={media.isPlaying ? "Pausar" : "Reproduzir"}
-                className="text-white hover:opacity-80 active:scale-90 disabled:opacity-25 cursor-pointer transition-all"
+                className="text-white hover:opacity-80 active:scale-90 cursor-pointer transition-all"
               >
                 {media.isPlaying ? (
                   <Pause size={18} weight="fill" />
@@ -351,8 +365,8 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
         )}
       </CollapsibleDrawer>
 
-      {/* ── 3. TimeSpot Total-Inversion Split-Action Toggles: Wi-Fi | Bluetooth ── */}
-      <div className="mt-4 flex flex-col">
+      {/* ── 2. TimeSpot Total-Inversion Split-Action Toggles: Wi-Fi | Bluetooth ── */}
+      <div className="flex flex-col">
         <div
           className={`grid gap-2 ${
             config.ccShowBluetooth ? "grid-cols-2" : "grid-cols-1"
@@ -398,11 +412,13 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                   wifiActive ? "text-black/60" : "text-zinc-500"
                 }`}
               >
-                {network?.connected
-                  ? network.adapterName
-                  : wifiActive
-                    ? "Ativo"
-                    : "Desligado"}
+                {connectedWifiSsid
+                  ? connectedWifiSsid
+                  : network?.connected
+                    ? network.adapterName
+                    : wifiActive
+                      ? "Ativo"
+                      : "Desligado"}
               </div>
             </div>
             <CaretDown
@@ -482,33 +498,130 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
         {/* Inline Accordion Drawers for Wi-Fi OR Bluetooth (0px unmount step!) */}
         <CollapsibleDrawer open={drawer === "wifi"} spacingClass="pt-2">
           <div className="rounded-2xl bg-[#0a0a0d] p-3 flex flex-col gap-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-[12px] font-medium text-white truncate">
-                  {network?.adapterName ?? "Sem adaptador"}
-                </div>
-                <div className="text-[10.5px] text-zinc-500 truncate">
-                  {network?.description ?? "—"}
-                </div>
+            <div className="flex items-center justify-between gap-2 text-[10.5px] tabular-nums text-zinc-400">
+              <div className="flex items-center gap-2 min-w-0 truncate">
+                <span className="text-zinc-200">{network?.ipv4 ?? "—"}</span>
+                {network && network.linkSpeedMbps > 0 && (
+                  <span className="text-zinc-500">
+                    {formatSpeed(network.linkSpeedMbps)}
+                  </span>
+                )}
+                <span className="text-zinc-500">
+                  ↑ {network ? formatRate(network.txBytesPerSec) : "0 B/s"}
+                </span>
               </div>
-              <button
-                type="button"
-                onClick={() => onOpenMsSettings("ms-settings:network-wifi")}
-                aria-label="Abrir configurações de rede"
-                className="text-zinc-400 hover:text-white active:scale-90 cursor-pointer transition-all shrink-0"
-              >
-                <ArrowSquareOut size={15} weight="bold" />
-              </button>
+              <div className="flex items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => loadWifiNetworks(true)}
+                  aria-label="Atualizar redes Wi-Fi"
+                  className="text-zinc-400 hover:text-white active:scale-90 cursor-pointer transition-all"
+                >
+                  <ArrowsClockwise
+                    size={14}
+                    weight="bold"
+                    className={scanningWifi ? "animate-spin" : ""}
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenMsSettings("ms-settings:network-wifi")}
+                  aria-label="Abrir configurações de rede"
+                  className="text-zinc-400 hover:text-white active:scale-90 cursor-pointer transition-all"
+                >
+                  <ArrowSquareOut size={14} weight="bold" />
+                </button>
+              </div>
             </div>
-            <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums text-zinc-300">
-              <span>{network?.ipv4 ?? "—"}</span>
-              <span className="text-zinc-500">
-                {network ? formatSpeed(network.linkSpeedMbps) : "—"}
-              </span>
-              <span className="text-zinc-500">
-                ↑ {network ? formatRate(network.txBytesPerSec) : "0 B/s"}
-              </span>
-            </div>
+
+            {wifiError && (
+              <div className="text-[10.5px] text-amber-300 px-1">
+                {wifiError}
+              </div>
+            )}
+
+            {wifiNetworks.length > 0 ? (
+              <div className="flex flex-col gap-1 max-h-[146px] overflow-y-auto borda-scroll pr-0.5">
+                {wifiNetworks.map((net) => {
+                  const isBusy = connectingSsid === net.ssid;
+                  const SignalIcon =
+                    net.signalQuality >= 65
+                      ? WifiHigh
+                      : net.signalQuality >= 35
+                        ? WifiMedium
+                        : WifiLow;
+                  return (
+                    <button
+                      key={net.ssid}
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleWifiSelect(net)}
+                      className="group flex items-center justify-between gap-2 py-1.5 px-1.5 rounded-xl hover:bg-white/[0.04] text-left cursor-pointer transition-colors disabled:opacity-50"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <SignalIcon
+                          size={14}
+                          weight="bold"
+                          className={
+                            net.connected
+                              ? "text-white shrink-0"
+                              : "text-zinc-500 group-hover:text-zinc-200 shrink-0"
+                          }
+                        />
+                        <span
+                          className={`text-[12px] truncate transition-colors ${
+                            net.connected
+                              ? "text-white font-medium"
+                              : "text-zinc-300 group-hover:text-white"
+                          }`}
+                        >
+                          {net.ssid}
+                        </span>
+                        {net.secured && !net.hasProfile && (
+                          <LockSimple
+                            size={11}
+                            weight="bold"
+                            className="text-zinc-600 shrink-0"
+                          />
+                        )}
+                      </div>
+
+                      <span
+                        className={`text-[10.5px] shrink-0 transition-colors ${
+                          isBusy
+                            ? "text-zinc-400"
+                            : net.connected
+                              ? "text-emerald-400 group-hover:text-red-300"
+                              : net.hasProfile
+                                ? "text-zinc-500 group-hover:text-white"
+                                : "text-zinc-600 group-hover:text-zinc-300"
+                        }`}
+                      >
+                        {isBusy
+                          ? net.connected
+                            ? "Saindo..."
+                            : "Conectando..."
+                          : net.connected
+                            ? "Conectado"
+                            : net.hasProfile
+                              ? "Conectar"
+                              : net.secured
+                                ? "Senha ↗"
+                                : "Aberta"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="py-1 text-[11px] text-zinc-500">
+                {scanningWifi
+                  ? "Procurando redes Wi-Fi..."
+                  : wifiActive
+                    ? "Nenhuma rede Wi-Fi encontrada."
+                    : "Wi-Fi desligado."}
+              </div>
+            )}
           </div>
         </CollapsibleDrawer>
 

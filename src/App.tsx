@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { List } from "@phosphor-icons/react";
+import { List, SlidersHorizontal } from "@phosphor-icons/react";
 import { api } from "./api";
 import { applyThemeCssVars } from "./theme";
+import { checkForBordaUpdate } from "./utils/updates";
 import { ClockButton } from "./components/ClockButton";
 import { DockItem } from "./components/DockItem";
 import { InvertedCorner } from "./components/InvertedCorner";
@@ -86,7 +87,12 @@ export default function App() {
   const [calendarNow, setCalendarNow] = useState(() => new Date());
 
   const [mouseLocalAxis, setMouseLocalAxis] = useState<number | null>(null);
-  const [draggingAppId, setDraggingAppId] = useState<string | null>(null);
+  const [dragState, setDragState] = useState<{
+    appId: string;
+    offsetPx: number;
+  } | null>(null);
+  const [ccTriggerHovered, setCcTriggerHovered] = useState(false);
+  const [updateAvailableTag, setUpdateAvailableTag] = useState<string | null>(null);
   const [barExtent, setBarExtent] = useState<number>(0);
   const [panelExtent, setPanelExtent] = useState<number>(344);
   const [panelExiting, setPanelExiting] = useState<boolean>(false);
@@ -95,6 +101,10 @@ export default function App() {
   const targetMouseAxisRef = useRef<number | null>(null);
   const smoothMouseAxisRef = useRef<number | null>(null);
   const mouseRafRef = useRef<number | null>(null);
+  const lastSyncRectsRef = useRef<number>(0);
+  const syncRectsTimerRef = useRef<number | null>(null);
+  const suppressNextClickRef = useRef<boolean>(false);
+  const updateCheckedRef = useRef<boolean>(false);
 
   // Refs for race-free rect reporting, focus history, hover bridge, and slider throttling
   const barRef = useRef<HTMLDivElement | null>(null);
@@ -108,7 +118,9 @@ export default function App() {
   const hoverWindowRef = useRef<HoverWindowState | null>(null);
   const visibleRef = useRef<boolean>(true);
   const dockAppsRef = useRef<DockAppGroup[]>([]);
-  const handleDockAppClickRef = useRef<(app: DockAppGroup) => void>(() => {});
+  const handleDockAppClickRef = useRef<
+    (app: DockAppGroup, e?: React.MouseEvent) => void
+  >(() => {});
   const isDraggingAudioRef = useRef<boolean>(false);
   const isDraggingBrightnessRef = useRef<boolean>(false);
   const volumeThrottleRef = useRef<number>(0);
@@ -125,10 +137,28 @@ export default function App() {
   const isVertical = config.edge === "left" || config.edge === "right";
   const isDocked = config.mode === "docked";
 
-  // Apply live Noctalia theme CSS variables whenever config updates
+  // Apply live theme CSS variables whenever config updates
   useEffect(() => {
     applyThemeCssVars(config);
   }, [config]);
+
+  // Silent startup update check (once per session when enabled)
+  useEffect(() => {
+    if (!config.checkUpdatesOnStartup || updateCheckedRef.current) return;
+    updateCheckedRef.current = true;
+    const timer = window.setTimeout(() => {
+      api
+        .getAppVersion()
+        .then((ver) => checkForBordaUpdate(ver))
+        .then((res) => {
+          if (res.status === "update-available") {
+            setUpdateAvailableTag(res.latestVersion);
+          }
+        })
+        .catch(() => {});
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [config.checkUpdatesOnStartup]);
 
   // Track last focused window per app so clicking a grouped app restores your exact window
   useEffect(() => {
@@ -188,6 +218,36 @@ export default function App() {
           api.onTray((items) => {
             if (!mounted) return;
             setTrayItems(items);
+          }),
+        ),
+        register(
+          api.onExternalDragHover(({ x, y }) => {
+            if (!mounted || !appsRowRef.current) return;
+            const buttons = appsRowRef.current.querySelectorAll<HTMLButtonElement>(
+              "[data-dock-app-id]",
+            );
+            for (const btn of buttons) {
+              const r = btn.getBoundingClientRect();
+              if (
+                x >= r.left - 4 &&
+                x <= r.right + 4 &&
+                y >= r.top - 6 &&
+                y <= r.bottom + 6
+              ) {
+                const appId = btn.dataset.dockAppId;
+                const target = dockAppsRef.current.find((a) => a.id === appId);
+                if (target && target.windows.length > 0) {
+                  const lastHwnd = lastFocusedHwndByApp.current.get(target.id);
+                  const preferred =
+                    (lastHwnd &&
+                      target.windows.find((w) => w.hwnd === lastHwnd)) ||
+                    target.windows.find((w) => !w.isMinimized) ||
+                    target.windows[0];
+                  api.focusWindow(preferred.hwnd).catch(() => {});
+                }
+                break;
+              }
+            }
           }),
         ),
         register(
@@ -268,6 +328,9 @@ export default function App() {
       }
       if (mouseRafRef.current !== null) {
         cancelAnimationFrame(mouseRafRef.current);
+      }
+      if (syncRectsTimerRef.current !== null) {
+        window.clearTimeout(syncRectsTimerRef.current);
       }
     };
   }, []);
@@ -386,10 +449,7 @@ export default function App() {
         refreshAudio();
         refreshNetwork();
       }
-      if (!calOpen) {
-        refreshNotifications();
-      }
-    }, 6000);
+    }, 20000);
 
     return () => {
       if (fastId !== null) window.clearInterval(fastId);
@@ -397,9 +457,10 @@ export default function App() {
     };
   }, [activePanel?.type]);
 
-  // ── Pixel-accurate interactive rect sync (zero ghost dead zones!) ──────────
-  const syncRects = useCallback(() => {
+  // ── Pixel-accurate interactive rect sync (throttled to <=16Hz so hover never floods IPC!) ──
+  const flushSyncRects = useCallback(() => {
     if (!visibleRef.current) return;
+    lastSyncRectsRef.current = performance.now();
     const rects: RectF[] = [];
     const pushEl = (el: HTMLElement | null) => {
       if (!el) return;
@@ -430,15 +491,32 @@ export default function App() {
     }
   }, []);
 
+  const syncRects = useCallback(() => {
+    const elapsed = performance.now() - lastSyncRectsRef.current;
+    if (elapsed >= 65) {
+      if (syncRectsTimerRef.current !== null) {
+        window.clearTimeout(syncRectsTimerRef.current);
+        syncRectsTimerRef.current = null;
+      }
+      flushSyncRects();
+    } else if (syncRectsTimerRef.current === null) {
+      syncRectsTimerRef.current = window.setTimeout(() => {
+        syncRectsTimerRef.current = null;
+        flushSyncRects();
+      }, 65 - elapsed);
+    }
+  }, [flushSyncRects]);
+
   useEffect(() => {
     if (!visible) return;
     const measureExtents = () => {
-      if (barRef.current) {
+      // Skip state-updating barExtent during hover magnification to prevent 60fps App re-renders!
+      if (barRef.current && targetMouseAxisRef.current === null) {
         const nextBar = isVertical
           ? barRef.current.offsetHeight
           : barRef.current.offsetWidth;
         if (nextBar > 0) {
-          setBarExtent((prev) => (Math.abs(prev - nextBar) > 1 ? nextBar : prev));
+          setBarExtent((prev) => (Math.abs(prev - nextBar) > 4 ? nextBar : prev));
         }
       }
       if (panelPopoverRef.current) {
@@ -447,7 +525,7 @@ export default function App() {
           : panelPopoverRef.current.offsetWidth;
         if (nextPanel > 0) {
           setPanelExtent((prev) =>
-            Math.abs(prev - nextPanel) > 1 ? nextPanel : prev,
+            Math.abs(prev - nextPanel) > 4 ? nextPanel : prev,
           );
         }
       }
@@ -469,24 +547,24 @@ export default function App() {
     }
 
     measureExtents();
-    syncRects();
-    const start = performance.now();
-    let rafId = 0;
-    const pump = () => {
+    flushSyncRects();
+    // Discrete sync checkpoints instead of a 60fps 820ms RAF loop
+    const t1 = window.setTimeout(flushSyncRects, 140);
+    const t2 = window.setTimeout(flushSyncRects, 380);
+    const t3 = window.setTimeout(() => {
       measureExtents();
-      syncRects();
-      if (performance.now() - start < 820) {
-        rafId = requestAnimationFrame(pump);
-      }
-    };
-    rafId = requestAnimationFrame(pump);
+      flushSyncRects();
+    }, 780);
 
     return () => {
       ro.disconnect();
-      cancelAnimationFrame(rafId);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.clearTimeout(t3);
     };
   }, [
     syncRects,
+    flushSyncRects,
     visible,
     isVertical,
     config.edge,
@@ -634,8 +712,8 @@ export default function App() {
       clearHoverTimers();
       const rect = el.getBoundingClientRect();
       const delay = hoverWindowRef.current
-        ? 60
-        : Math.max(80, config.hoverPreviewDelayMs || 220);
+        ? 90
+        : Math.max(150, config.hoverPreviewDelayMs || 500);
 
       hoverOpenTimerRef.current = window.setTimeout(() => {
         hoverOpenTimerRef.current = null;
@@ -672,13 +750,32 @@ export default function App() {
     [clearHoverTimers],
   );
 
-  // Clicking ANY running app ALWAYS brings it directly to foreground (even if grouped!)
+  // Native Windows taskbar click behaviors:
+  // - Ctrl + Shift + Click -> Run as Administrator
+  // - Shift + Click        -> Launch new instance
+  // - Ctrl + Click         -> Cycle grouped windows
+  // - Normal Click         -> Bring running app directly to foreground (or launch if closed)
   const handleDockAppClick = useCallback(
-    (app: DockAppGroup) => {
+    (app: DockAppGroup, e?: React.MouseEvent) => {
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
+
       clearHoverTimers();
       setHoverWindow(null);
       setContextMenu(null);
       setActivePanel(null);
+
+      if (e?.ctrlKey && e?.shiftKey) {
+        api.launchAppElevated(app.exePath, app.args).catch(() => {});
+        return;
+      }
+
+      if (e?.shiftKey) {
+        api.launchApp(app.exePath, app.args).catch(() => {});
+        return;
+      }
 
       if (app.windows.length === 0) {
         api.launchApp(app.exePath, app.args).catch(() => {});
@@ -695,10 +792,16 @@ export default function App() {
         return;
       }
 
-      // 2+ grouped windows: bring to foreground immediately (restore last focused or cycle if already active)
+      // 2+ grouped windows: Ctrl+Click always cycles; normal click restores last focused or cycles if active
       const activeIdx = app.windows.findIndex(
         (w) => w.isActive && !w.isMinimized,
       );
+      if (e?.ctrlKey) {
+        const nextIdx = activeIdx === -1 ? 0 : (activeIdx + 1) % app.windows.length;
+        api.focusWindow(app.windows[nextIdx].hwnd).catch(() => {});
+        return;
+      }
+
       if (activeIdx !== -1) {
         const nextWin = app.windows[(activeIdx + 1) % app.windows.length];
         api.focusWindow(nextWin.hwnd).catch(() => {});
@@ -728,27 +831,115 @@ export default function App() {
     });
   }, []);
 
-  const draggingApp = dockApps.find((a) => a.id === draggingAppId);
+  // Pointer-based physics spring reorder (pinned stays persisted, unpinned stays session-ordered)
+  const handlePointerStartDrag = useCallback(
+    (e: React.PointerEvent, app: DockAppGroup, startIdx: number) => {
+      if (e.button !== 0) return;
 
-  // Pinned order is persisted in config; open unpinned apps keep a session-only order
-  const handleDropOnApp = (targetId: string) => {
-    if (!draggingApp || draggingApp.id === targetId) return;
-    const ids = draggingApp.isPinned
-      ? config.pinnedApps.map((p) => p.id.toLowerCase())
-      : [...unpinnedOrder];
-    const fromIdx = ids.indexOf(draggingApp.id);
-    const toIdx = ids.indexOf(targetId);
-    if (fromIdx === -1 || toIdx === -1) return;
-    ids.splice(toIdx, 0, ...ids.splice(fromIdx, 1));
-    if (draggingApp.isPinned) {
-      api
-        .reorderPinnedApps(ids)
-        .then(setConfig)
-        .catch((err) => console.error("Erro ao reordenar apps:", err));
-    } else {
-      setUnpinnedOrder(ids);
-    }
-  };
+      const baseSize =
+        config.pillScale === "compact"
+          ? 34
+          : config.pillScale === "comfortable"
+            ? 42
+            : 38;
+      const slotStep = baseSize + 4;
+      const startCoord = isVertical ? e.clientY : e.clientX;
+      let anchorCoord = startCoord;
+      let currentIdx = startIdx;
+      let started = false;
+      let pinnedOrderDirty = false;
+      let latestPinnedIds: string[] = config.pinnedApps.map((p) =>
+        p.id.toLowerCase(),
+      );
+
+      const pinnedCount = config.pinnedApps.length;
+      const groupMin = app.isPinned ? 0 : pinnedCount;
+      const groupMax = app.isPinned
+        ? Math.max(0, pinnedCount - 1)
+        : Math.max(pinnedCount, dockAppsRef.current.length - 1);
+
+      const onMove = (ev: PointerEvent) => {
+        const pos = isVertical ? ev.clientY : ev.clientX;
+        const rawDelta = pos - anchorCoord;
+
+        if (!started) {
+          if (Math.abs(pos - startCoord) < 6) return;
+          started = true;
+          suppressNextClickRef.current = true;
+          clearHoverTimers();
+          setHoverWindow(null);
+          setActivePanel(null);
+          setContextMenu(null);
+          targetMouseAxisRef.current = null;
+          smoothMouseAxisRef.current = null;
+          setMouseLocalAxis(null);
+        }
+
+        const shiftSlots = Math.trunc(rawDelta / (slotStep * 0.65));
+        if (shiftSlots !== 0) {
+          const nextIdx = Math.max(
+            groupMin,
+            Math.min(groupMax, currentIdx + shiftSlots),
+          );
+          if (nextIdx !== currentIdx) {
+            const stepsMoved = nextIdx - currentIdx;
+            anchorCoord += stepsMoved * slotStep;
+            currentIdx = nextIdx;
+
+            if (app.isPinned) {
+              pinnedOrderDirty = true;
+              setConfig((prev) => {
+                const pins = [...prev.pinnedApps];
+                const from = pins.findIndex(
+                  (p) => p.id.toLowerCase() === app.id,
+                );
+                if (from === -1 || from === nextIdx) return prev;
+                const [moved] = pins.splice(from, 1);
+                pins.splice(nextIdx, 0, moved);
+                latestPinnedIds = pins.map((p) => p.id.toLowerCase());
+                return { ...prev, pinnedApps: pins };
+              });
+            } else {
+              const targetUnpinnedIdx = nextIdx - pinnedCount;
+              setUnpinnedOrder((prev) => {
+                const next = [...prev];
+                const from = next.indexOf(app.id);
+                if (from === -1 || from === targetUnpinnedIdx) return prev;
+                const [moved] = next.splice(from, 1);
+                next.splice(targetUnpinnedIdx, 0, moved);
+                return next;
+              });
+            }
+          }
+        }
+
+        setDragState({ appId: app.id, offsetPx: pos - anchorCoord });
+      };
+
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        setDragState(null);
+        if (started) {
+          window.setTimeout(() => {
+            suppressNextClickRef.current = false;
+          }, 80);
+          if (pinnedOrderDirty && latestPinnedIds.length > 0) {
+            api
+              .reorderPinnedApps(latestPinnedIds)
+              .then(setConfig)
+              .catch(() => {});
+          }
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    },
+    [clearHoverTimers, config.pillScale, config.pinnedApps, isVertical],
+  );
 
   const throttledMasterVolume = useCallback((vol: number) => {
     setAudio((prev) =>
@@ -815,15 +1006,17 @@ export default function App() {
           return;
         }
         const delta = target - current;
-        if (Math.abs(delta) < 0.35) {
+        if (Math.abs(delta) < 1.2) {
           smoothMouseAxisRef.current = target;
-          setMouseLocalAxis(target);
+          setMouseLocalAxis(Math.round(target));
           mouseRafRef.current = null;
           return;
         }
-        const next = current + delta * 0.24;
+        const next = current + delta * 0.28;
         smoothMouseAxisRef.current = next;
-        setMouseLocalAxis(next);
+        setMouseLocalAxis((prev) =>
+          prev !== null && Math.abs(prev - next) < 1.5 ? prev : Math.round(next),
+        );
         mouseRafRef.current = requestAnimationFrame(step);
       };
       mouseRafRef.current = requestAnimationFrame(step);
@@ -852,23 +1045,59 @@ export default function App() {
     />
   );
 
+  const ccIsOpen = activePanel?.type === "control-center";
+
   const controlCenterTrigger = (
     <motion.button
-      whileTap={{ scale: 0.92 }}
+      whileTap={{ scale: 0.9 }}
       type="button"
-      aria-label="Abrir Central de Controle"
+      aria-label={
+        ccIsOpen ? "Fechar Central de Controle" : "Abrir Central de Controle"
+      }
+      onMouseEnter={() => setCcTriggerHovered(true)}
+      onMouseLeave={() => setCcTriggerHovered(false)}
       onClick={() => togglePanel({ type: "control-center" })}
-      className={`relative flex items-center justify-center rounded-xl transition-colors cursor-pointer shrink-0 ${
+      className={`relative flex items-center justify-center rounded-xl transition-all duration-200 cursor-pointer shrink-0 ${
         isVertical ? "w-9 h-9" : "w-9 h-8"
       } ${
-        activePanel?.type === "control-center"
-          ? "text-white"
+        ccIsOpen
+          ? "text-white [filter:drop-shadow(0_0_8px_rgba(var(--borda-accent-rgb),0.55))]"
           : "text-zinc-400 hover:text-white"
       }`}
     >
-      <List size={18} weight="bold" />
+      <AnimatePresence mode="wait" initial={false}>
+        {ccIsOpen ? (
+          <motion.span
+            key="cc-icon-open"
+            initial={{ opacity: 0, rotate: -45, scale: 0.78 }}
+            animate={{ opacity: 1, rotate: 0, scale: 1 }}
+            exit={{ opacity: 0, rotate: 45, scale: 0.78 }}
+            transition={{ duration: 0.18, ease: EASE_BORDA }}
+            className="flex items-center justify-center"
+          >
+            <SlidersHorizontal size={18} weight="bold" />
+          </motion.span>
+        ) : (
+          <motion.span
+            key="cc-icon-closed"
+            initial={{ opacity: 0, rotate: 45, scale: 0.78 }}
+            animate={{ opacity: 1, rotate: 0, scale: 1 }}
+            exit={{ opacity: 0, rotate: -45, scale: 0.78 }}
+            transition={{ duration: 0.18, ease: EASE_BORDA }}
+            className="flex items-center justify-center"
+          >
+            <List size={18} weight={ccTriggerHovered ? "bold" : "regular"} />
+          </motion.span>
+        )}
+      </AnimatePresence>
       {(audio?.masterMuted || (network && !network.connected)) && (
         <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-red-400" />
+      )}
+      {updateAvailableTag && !audio?.masterMuted && network?.connected && (
+        <span
+          style={{ backgroundColor: "var(--borda-accent)" }}
+          className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full borda-indicator-glow"
+        />
       )}
     </motion.button>
   );
@@ -891,14 +1120,14 @@ export default function App() {
         setActivePanel(null);
         setContextMenu({ kind: "bar", x: e.clientX, y: e.clientY });
       }}
-      className={`flex items-center ${isVertical ? "flex-col" : "flex-row"} ${
+      className={`flex items-center justify-between ${isVertical ? "flex-col" : "flex-row"} ${
         isDocked
           ? isVertical
-            ? "h-full w-full justify-between py-2.5 px-1.5 gap-2"
-            : "w-full h-full justify-between px-3 gap-2"
+            ? "h-full w-full py-2.5 px-1.5 gap-2"
+            : "w-full h-full px-3 gap-2"
           : isVertical
-            ? "py-2 px-1.5 gap-2"
-            : "px-2 py-1.5 gap-2"
+            ? "h-full py-2 px-1.5 gap-2"
+            : "w-full px-2 py-1.5 gap-2"
       }`}
     >
       {/* Start extremity */}
@@ -927,8 +1156,14 @@ export default function App() {
               magnification={config.magnification}
               mouseRestAxis={mouseLocalAxis}
               isPreviewOpen={hoverWindow?.appId === app.id}
-              suppressTooltip={suppressTooltip}
-              onClick={() => handleDockAppClick(app)}
+              suppressTooltip={suppressTooltip || dragState !== null}
+              isDragging={dragState?.appId === app.id}
+              isAnyDragging={dragState !== null}
+              dragOffsetPx={
+                dragState?.appId === app.id ? dragState.offsetPx : 0
+              }
+              onPointerStartDrag={handlePointerStartDrag}
+              onClick={(e) => handleDockAppClick(app, e)}
               onMiddleClick={() =>
                 api.launchApp(app.exePath, app.args).catch(() => {})
               }
@@ -942,17 +1177,6 @@ export default function App() {
               }}
               onHoverEnter={handleDockItemHoverEnter}
               onHoverLeave={handleDockItemHoverLeave}
-              acceptDrop={draggingApp?.isPinned === app.isPinned}
-              onDragStartApp={(id) => {
-                clearHoverTimers();
-                setHoverWindow(null);
-                setDraggingAppId(id);
-              }}
-              onDragEndApp={() => {
-                setDraggingAppId(null);
-                handleAppsMouseLeave();
-              }}
-              onDropOnApp={handleDropOnApp}
             />
           ))}
         </AnimatePresence>
@@ -965,12 +1189,13 @@ export default function App() {
     </div>
   );
 
-  // Hover Window List positioning (anchored directly to hovered icon)
+  // Hover Window List positioning (anchored directly to hovered icon, wide enough for live thumbnails)
   const hoverPopoverStyle = useMemo<React.CSSProperties>(() => {
     if (!hoverWindow) return {};
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const popW = 300;
+    const count = hoveredWindowsApp?.windows.length ?? 2;
+    const popW = Math.min(vw - 24, Math.max(240, Math.min(count, 3) * 214 + 32));
     const popH = 220;
     const gap = isDocked ? 54 : (config.floatingMargin || 10) + 56;
 
@@ -1000,7 +1225,7 @@ export default function App() {
       Math.min(hoverWindow.anchorCenterY - popH / 2, vh - popH - 10),
     );
     return { right: gap, top };
-  }, [hoverWindow, config.edge, config.floatingMargin, isDocked]);
+  }, [hoverWindow, hoveredWindowsApp?.windows.length, config.edge, config.floatingMargin, isDocked]);
 
   const panelSlideOrigin = {
     x: config.edge === "left" ? -12 : config.edge === "right" ? 12 : 0,
@@ -1034,15 +1259,35 @@ export default function App() {
 
   const hiddenOffset = getHiddenOffset(config.edge);
 
-  // ── Welded Notch Pixel geometry (fixed 344px panel + concave inverted border-radius!) ─
+  // ── Welded Notch Pixel geometry (344px CC / 548px 2-col Calendar + concave inverted corners) ─
+  // A 16px concave ear + 18px outer radius needs >= 36px clearance per side (72px total).
+  // - When the bar is wide enough (Docked or wide Pill > panel + 72px): panel rises as a notch
+  //   with crisp 16px concave InvertedCorner ears welded onto the bar.
+  // - When the panel is wider than or close to the pill (e.g. 2-col Calendar over a shorter pill):
+  //   instead of an awkward mushroom overhang, the pill bar smoothly widens to match the panel's
+  //   exact width, fusing panel + taskbar into one seamless continuous rounded monolith!
+  const expectedPanelExtent =
+    activePanel?.type === "calendar"
+      ? isVertical
+        ? 410
+        : 344
+      : isVertical
+        ? 320
+        : 344;
   const effectivePanelExtent =
-    panelExtent > 0 ? panelExtent : isVertical ? 360 : 344;
+    activePanel !== null
+      ? expectedPanelExtent
+      : panelExtent > 0
+        ? panelExtent
+        : expectedPanelExtent;
+  const panelWeldedVisual = activePanel !== null || panelExiting;
   const barWiderThanPanel =
-    isDocked || barExtent > effectivePanelExtent + 28;
-  const panelWiderThanBar =
-    !isDocked && barExtent > 0 && effectivePanelExtent > barExtent + 28;
-  const weldedSameExtent =
-    !isDocked && activePanel !== null && !barWiderThanPanel && !panelWiderThanBar;
+    isDocked || barExtent > effectivePanelExtent + 72;
+  const fusePanelAndBar =
+    !isDocked && panelWeldedVisual && !barWiderThanPanel;
+  const fusedExtent = fusePanelAndBar
+    ? Math.max(barExtent, effectivePanelExtent)
+    : undefined;
 
   const isStartPanel =
     (activePanel?.type === "calendar" && !config.swapBarEnds) ||
@@ -1051,7 +1296,7 @@ export default function App() {
   const outerR = Math.max(18, (config.cornerRadius || 16) + 2);
   const barR = isDocked ? 0 : config.cornerRadius || 16;
 
-  // Panel welded border-radius & overlap into bar
+  // Panel welded border-radius & overlap into bar (always welds flush — 0 seam!)
   const panelWeldedStyle: React.CSSProperties = (() => {
     const baseBg: React.CSSProperties = {
       background:
@@ -1060,16 +1305,6 @@ export default function App() {
       borderStyle: "solid",
     };
 
-    if (panelWiderThanBar) {
-      // Panel is wider than the narrow pill below it: full rounded card on top
-      return {
-        ...baseBg,
-        borderWidth: "1px",
-        borderRadius: `${outerR}px`,
-      };
-    }
-
-    // Bar is wider (Docked or wide Pill) OR same width: panel welds flush into bar edge (0 seam!)
     if (config.edge === "bottom") {
       return {
         ...baseBg,
@@ -1079,7 +1314,7 @@ export default function App() {
         borderBottomWidth: "0px",
         borderRadius: `${outerR}px ${outerR}px 0 0`,
         marginBottom: "-1px",
-        minWidth: weldedSameExtent ? `${barExtent}px` : undefined,
+        minWidth: fusedExtent ? `${fusedExtent}px` : undefined,
       };
     }
     if (config.edge === "top") {
@@ -1091,7 +1326,7 @@ export default function App() {
         borderTopWidth: "0px",
         borderRadius: `0 0 ${outerR}px ${outerR}px`,
         marginTop: "-1px",
-        minWidth: weldedSameExtent ? `${barExtent}px` : undefined,
+        minWidth: fusedExtent ? `${fusedExtent}px` : undefined,
       };
     }
     if (config.edge === "left") {
@@ -1103,7 +1338,7 @@ export default function App() {
         borderLeftWidth: "0px",
         borderRadius: `0 ${outerR}px ${outerR}px 0`,
         marginLeft: "-1px",
-        minHeight: weldedSameExtent ? `${barExtent}px` : undefined,
+        minHeight: fusedExtent ? `${fusedExtent}px` : undefined,
       };
     }
     return {
@@ -1114,7 +1349,7 @@ export default function App() {
       borderRightWidth: "0px",
       borderRadius: `${outerR}px 0 0 ${outerR}px`,
       marginRight: "-1px",
-      minHeight: weldedSameExtent ? `${barExtent}px` : undefined,
+      minHeight: fusedExtent ? `${fusedExtent}px` : undefined,
     };
   })();
 
@@ -1125,42 +1360,58 @@ export default function App() {
     }
   }, [activePanel]);
 
-  const panelWeldedVisual = activePanel !== null || panelExiting;
-
-  // Bar welded border-radius & overlap when a wider panel sits above/beside a narrow pill
+  // Bar welded border-radius & smooth widening when fused with a wider panel
   const barWeldedStyle: React.CSSProperties = (() => {
+    const smoothTransition = activePanel
+      ? "min-width 380ms cubic-bezier(0.02, 0.72, 0.15, 0.99), min-height 380ms cubic-bezier(0.02, 0.72, 0.15, 0.99)"
+      : "min-width 340ms cubic-bezier(0.43, 0.1, 0.43, 0.98), min-height 340ms cubic-bezier(0.43, 0.1, 0.43, 0.98)";
+
     if (isDocked || !panelWeldedVisual) {
-      return { borderRadius: isDocked ? 0 : `${barR}px` };
+      return {
+        borderRadius: isDocked ? 0 : `${barR}px`,
+        minWidth: isDocked || isVertical ? undefined : "0px",
+        minHeight: isDocked || !isVertical ? undefined : "0px",
+        transition: smoothTransition,
+      };
     }
     if (barWiderThanPanel) {
-      return { borderRadius: `${barR}px` };
+      return {
+        borderRadius: `${barR}px`,
+        transition: smoothTransition,
+      };
     }
-    // Panel is wider OR same width: weld bar flush into the panel with 0 seam
+
+    const smoothMinSize: React.CSSProperties = fusedExtent
+      ? isVertical
+        ? { minHeight: `${fusedExtent}px`, transition: smoothTransition }
+        : { minWidth: `${fusedExtent}px`, transition: smoothTransition }
+      : { transition: smoothTransition };
+
     if (config.edge === "bottom") {
       return {
+        ...smoothMinSize,
         borderRadius: `0 0 ${barR}px ${barR}px`,
         borderTopWidth: "0px",
-        marginTop: panelWiderThanBar ? "-1px" : undefined,
       };
     }
     if (config.edge === "top") {
       return {
+        ...smoothMinSize,
         borderRadius: `${barR}px ${barR}px 0 0`,
         borderBottomWidth: "0px",
-        marginBottom: panelWiderThanBar ? "-1px" : undefined,
       };
     }
     if (config.edge === "left") {
       return {
+        ...smoothMinSize,
         borderRadius: `${barR}px 0 0 ${barR}px`,
         borderRightWidth: "0px",
-        marginRight: panelWiderThanBar ? "-1px" : undefined,
       };
     }
     return {
+      ...smoothMinSize,
       borderRadius: `0 ${barR}px ${barR}px 0`,
       borderLeftWidth: "0px",
-      marginLeft: panelWiderThanBar ? "-1px" : undefined,
     };
   })();
 
@@ -1181,6 +1432,7 @@ export default function App() {
       return (
         <CalendarPanel
           now={calendarNow}
+          edge={config.edge}
           clock24h={config.clock24h}
           notifications={notifications}
           onActivateNotification={(item) => {
@@ -1268,15 +1520,27 @@ export default function App() {
           isDraggingAudioRef.current = dragging;
         }}
         onMediaCommand={(cmd) => {
+          // Instant optimistic UI toggle on play_pause + double verification sync
+          if (cmd === "play_pause") {
+            setMedia((prev) =>
+              prev ? { ...prev, isPlaying: !prev.isPlaying } : prev,
+            );
+          }
           api
             .mediaCommand(cmd)
-            .then(() =>
-              setTimeout(
+            .then(() => {
+              window.setTimeout(
                 () => api.getMediaState().then(setMedia).catch(() => {}),
-                180,
-              ),
-            )
-            .catch(() => {});
+                260,
+              );
+              window.setTimeout(
+                () => api.getMediaState().then(setMedia).catch(() => {}),
+                750,
+              );
+            })
+            .catch(() => {
+              api.getMediaState().then(setMedia).catch(() => {});
+            });
         }}
         onToggleRadio={(kind) => {
           api
@@ -1652,7 +1916,7 @@ export default function App() {
                         transition: { duration: 0.34, ease: EASE_CLOSE },
                       }
                 }
-                className="overflow-hidden"
+                className="overflow-hidden rounded-[inherit]"
               >
                 <motion.div
                   initial={{
@@ -1672,6 +1936,7 @@ export default function App() {
                     y: panelSlideOrigin.y * 0.35,
                     transition: { duration: 0.22, ease: EASE_CLOSE },
                   }}
+                  className="rounded-[inherit]"
                 >
                   {renderActivePanelBody()}
                 </motion.div>
@@ -1684,64 +1949,12 @@ export default function App() {
         <div
           ref={barRef}
           style={barWeldedStyle}
-          className={`relative overflow-visible shrink-0 ${
-            panelWiderThanBar ? "z-20" : "z-10"
-          } ${
+          className={`relative overflow-visible shrink-0 z-10 ${
             isDocked
               ? `borda-docked-surface ${dockedSizeClass}`
               : "borda-surface"
           }`}
         >
-          {/* Concave inverted-radius ears when the fixed 344px panel is wider than a short pill */}
-          {panelWeldedVisual && panelWiderThanBar && config.edge === "bottom" && (
-            <>
-              <InvertedCorner
-                quadrant="tr"
-                className="absolute top-0 right-full"
-              />
-              <InvertedCorner
-                quadrant="tl"
-                className="absolute top-0 left-full"
-              />
-            </>
-          )}
-          {panelWeldedVisual && panelWiderThanBar && config.edge === "top" && (
-            <>
-              <InvertedCorner
-                quadrant="br"
-                className="absolute bottom-0 right-full"
-              />
-              <InvertedCorner
-                quadrant="bl"
-                className="absolute bottom-0 left-full"
-              />
-            </>
-          )}
-          {panelWeldedVisual && panelWiderThanBar && config.edge === "left" && (
-            <>
-              <InvertedCorner
-                quadrant="br"
-                className="absolute right-0 bottom-full"
-              />
-              <InvertedCorner
-                quadrant="tr"
-                className="absolute right-0 top-full"
-              />
-            </>
-          )}
-          {panelWeldedVisual && panelWiderThanBar && config.edge === "right" && (
-            <>
-              <InvertedCorner
-                quadrant="bl"
-                className="absolute left-0 bottom-full"
-              />
-              <InvertedCorner
-                quadrant="tl"
-                className="absolute left-0 top-full"
-              />
-            </>
-          )}
-
           {mainStrip}
         </div>
       </motion.div>
@@ -1762,6 +1975,9 @@ export default function App() {
             }}
             onLaunchNew={(app) => {
               api.launchApp(app.exePath, app.args).catch(() => {});
+            }}
+            onLaunchAdmin={(app) => {
+              api.launchAppElevated(app.exePath, app.args).catch(() => {});
             }}
             onCloseAll={(app) => {
               app.windows.forEach((w) => api.closeWindow(w.hwnd).catch(() => {}));

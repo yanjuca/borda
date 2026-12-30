@@ -6,11 +6,13 @@ import {
   PushPin,
   PushPinSlash,
   Plus,
+  ShieldCheck,
   Sliders,
   X,
   Power,
   Stack,
 } from "@phosphor-icons/react";
+import { AbyssBackdrop } from "./AbyssBackdrop";
 import type { DockAppGroup, Edge } from "../types";
 
 export type ContextMenuState =
@@ -35,6 +37,7 @@ interface AppContextMenuProps {
   onPin: (app: DockAppGroup) => void;
   onUnpin: (app: DockAppGroup) => void;
   onLaunchNew: (app: DockAppGroup) => void;
+  onLaunchAdmin: (app: DockAppGroup) => void;
   onCloseAll: (app: DockAppGroup) => void;
   onOpenSettings: () => void;
   onOpenTaskManager: () => void;
@@ -52,6 +55,7 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
   onPin,
   onUnpin,
   onLaunchNew,
+  onLaunchAdmin,
   onCloseAll,
   onOpenSettings,
   onOpenTaskManager,
@@ -64,8 +68,8 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
 
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const menuW = 224;
-  const menuH = 224;
+  const menuW = 178;
+  const menuH = 186;
   const barClearance = isDocked ? 56 : 66;
 
   let posStyle: React.CSSProperties;
@@ -100,12 +104,13 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
         transition: { duration: 0.22, ease: [0.43, 0.1, 0.43, 0.98] },
       }}
       style={posStyle}
-      className="fixed z-50 w-[224px] p-1.5 rounded-2xl borda-surface flex flex-col gap-1"
+      className="fixed z-50 w-[178px] p-1 rounded-xl borda-surface borda-abyss-bg flex flex-col gap-0.5"
       onContextMenu={(e) => e.preventDefault()}
     >
+      <AbyssBackdrop intensity="subtle" />
       {menu.kind === "app" ? (
         <>
-          <div className="px-2.5 py-1.5 rounded-xl borda-card font-display text-[16px] leading-tight text-zinc-100 truncate">
+          <div className="px-2 py-1 font-display font-medium text-[12.5px] leading-tight text-zinc-100 truncate">
             {menu.app.name}
           </div>
 
@@ -116,17 +121,17 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               else onPin(menu.app);
               onDismiss();
             }}
-            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
+            className="group flex items-center gap-2 px-2 py-1 rounded-lg text-[11px] text-zinc-400 hover:text-white cursor-pointer transition-colors"
           >
             {menu.app.isPinned ? (
               <>
-                <PushPinSlash size={15} className="text-zinc-400" />
-                <span>Desafixar da Borda</span>
+                <PushPinSlash size={13} weight="bold" className="shrink-0" />
+                <span>Desafixar</span>
               </>
             ) : (
               <>
-                <PushPin size={15} className="text-zinc-400" />
-                <span>Fixar na Borda</span>
+                <PushPin size={13} weight="bold" className="shrink-0" />
+                <span>Fixar na barra</span>
               </>
             )}
           </button>
@@ -137,10 +142,22 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               onLaunchNew(menu.app);
               onDismiss();
             }}
-            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
+            className="group flex items-center gap-2 px-2 py-1 rounded-lg text-[11px] text-zinc-400 hover:text-white cursor-pointer transition-colors"
           >
-            <Plus size={15} className="text-zinc-400" />
-            <span>Abrir nova janela</span>
+            <Plus size={13} weight="bold" className="shrink-0" />
+            <span>Nova janela</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onLaunchAdmin(menu.app);
+              onDismiss();
+            }}
+            className="group flex items-center gap-2 px-2 py-1 rounded-lg text-[11px] text-zinc-400 hover:text-white cursor-pointer transition-colors"
+          >
+            <ShieldCheck size={13} weight="bold" className="shrink-0" />
+            <span>Executar como admin</span>
           </button>
 
           {menu.app.isOpen && (
@@ -150,12 +167,12 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
                 onCloseAll(menu.app);
                 onDismiss();
               }}
-              className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-red-300 hover:bg-red-500/15 hover:text-red-200 cursor-pointer transition-colors"
+              className="group flex items-center gap-2 px-2 py-1 rounded-lg text-[11px] text-red-400/80 hover:text-red-300 cursor-pointer transition-colors"
             >
-              <X size={15} />
+              <X size={13} weight="bold" className="shrink-0" />
               <span>
                 {menu.app.windows.length > 1
-                  ? `Fechar ${menu.app.windows.length} janelas`
+                  ? `Fechar (${menu.app.windows.length})`
                   : "Fechar janela"}
               </span>
             </button>
@@ -169,9 +186,9 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               onToggleMode();
               onDismiss();
             }}
-            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
+            className="flex items-center gap-2 px-2 py-1 rounded-lg text-[11px] text-zinc-400 hover:text-white cursor-pointer transition-colors"
           >
-            <Stack size={15} className="text-zinc-400" />
+            <Stack size={13} weight="bold" className="shrink-0" />
             <span>{isDocked ? "Modo Pílula" : "Modo Barra Colada"}</span>
           </button>
 
@@ -181,9 +198,9 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               onOpenSettings();
               onDismiss();
             }}
-            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
+            className="flex items-center gap-2 px-2 py-1 rounded-lg text-[11px] text-zinc-400 hover:text-white cursor-pointer transition-colors"
           >
-            <Sliders size={15} className="text-zinc-400" />
+            <Sliders size={13} weight="bold" className="shrink-0" />
             <span>Personalizar Borda</span>
           </button>
 
@@ -193,9 +210,9 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               onOpenTaskManager();
               onDismiss();
             }}
-            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
+            className="flex items-center gap-2 px-2 py-1 rounded-lg text-[11px] text-zinc-400 hover:text-white cursor-pointer transition-colors"
           >
-            <Pulse size={15} className="text-zinc-400" />
+            <Pulse size={13} weight="bold" className="shrink-0" />
             <span>Gerenciador de Tarefas</span>
           </button>
 
@@ -205,10 +222,10 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               onOpenWindowsSettings();
               onDismiss();
             }}
-            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer transition-colors"
+            className="flex items-center gap-2 px-2 py-1 rounded-lg text-[11px] text-zinc-400 hover:text-white cursor-pointer transition-colors"
           >
-            <GearSix size={15} className="text-zinc-400" />
-            <span>Configurações do Windows</span>
+            <GearSix size={13} weight="bold" className="shrink-0" />
+            <span>Config. do Windows</span>
           </button>
 
           <button
@@ -217,9 +234,9 @@ export const AppContextMenu: React.FC<AppContextMenuProps> = ({
               onQuit();
               onDismiss();
             }}
-            className="mt-1 flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-red-300 hover:bg-red-500/15 hover:text-red-200 cursor-pointer transition-colors"
+            className="mt-0.5 flex items-center gap-2 px-2 py-1 rounded-lg text-[11px] text-red-400/80 hover:text-red-300 cursor-pointer transition-colors"
           >
-            <Power size={15} />
+            <Power size={13} weight="bold" className="shrink-0" />
             <span>Sair do Borda</span>
           </button>
         </>

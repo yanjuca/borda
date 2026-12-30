@@ -15,9 +15,21 @@ export interface ThemePreset {
 
 export const THEME_PRESETS: ThemePreset[] = [
   {
+    id: "abyss",
+    name: "Borda Abyss",
+    description: "Névoa subaquática + halftone na cor de destaque sobre preto puro",
+    surfaceRgb: "0, 0, 0",
+    elevatedRgb: "10, 10, 12",
+    sidebarRgb: "0, 0, 0",
+    borderColor: "#1b1b1f",
+    cardBorderColor: "#16161a",
+    defaultAccent: "#38bdf8",
+    previewSwatches: ["#000000", "#16161a", "#38bdf8"],
+  },
+  {
     id: "oled",
     name: "OLED Puro",
-    description: "Preto absoluto #000000 com bordas escuras sutis",
+    description: "Preto absoluto #000000 sem textura atmosférica",
     surfaceRgb: "0, 0, 0",
     elevatedRgb: "10, 10, 12",
     sidebarRgb: "0, 0, 0",
@@ -130,12 +142,22 @@ export function applyThemeCssVars(config: BordaConfig) {
   const [ar, ag, ab] = hexToRgbTuple(accent);
   const accentFg = getContrastTextOnHex(accent);
 
+  const borderColor =
+    preset.id === "abyss"
+      ? `color-mix(in srgb, ${accent} 16%, #18181c)`
+      : preset.borderColor;
+  const cardBorderColor =
+    preset.id === "abyss"
+      ? `color-mix(in srgb, ${accent} 10%, #141418)`
+      : preset.cardBorderColor;
+
   const root = document.documentElement.style;
+  document.documentElement.dataset.theme = preset.id;
   root.setProperty("--borda-surface-rgb", preset.surfaceRgb);
   root.setProperty("--borda-elevated-rgb", preset.elevatedRgb);
   root.setProperty("--borda-sidebar-rgb", preset.sidebarRgb);
-  root.setProperty("--borda-border", preset.borderColor);
-  root.setProperty("--borda-card-border", preset.cardBorderColor);
+  root.setProperty("--borda-border", borderColor);
+  root.setProperty("--borda-card-border", cardBorderColor);
   root.setProperty("--borda-surface-opacity", String(opacity));
   root.setProperty("--borda-accent", accent);
   root.setProperty("--borda-accent-rgb", `${ar}, ${ag}, ${ab}`);
