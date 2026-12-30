@@ -73,6 +73,9 @@ pub struct BordaConfig {
     pub cc_show_telemetry: bool,
     pub cc_show_power: bool,
     pub check_updates_on_startup: bool,
+    pub launcher_enabled: bool,
+    pub launcher_mode: String,
+    pub clipboard_history_enabled: bool,
 }
 
 impl Default for BordaConfig {
@@ -108,6 +111,9 @@ impl Default for BordaConfig {
             cc_show_telemetry: true,
             cc_show_power: true,
             check_updates_on_startup: true,
+            launcher_enabled: true,
+            launcher_mode: "welded".to_string(),
+            clipboard_history_enabled: true,
         }
     }
 }

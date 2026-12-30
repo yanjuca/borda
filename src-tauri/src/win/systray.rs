@@ -1,3 +1,4 @@
+use crate::win::com::ComGuard;
 use crate::win::icons::{get_icon_for_path, hicon_to_png_data_url};
 use crate::win::taskbar::find_explorer_tray_hwnd;
 use crate::win::windows::{focus_window, get_process_exe_path, launch_app};
@@ -10,8 +11,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use tauri::{AppHandle, Emitter};
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, Interface, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -22,20 +24,26 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationElement3,
+    IUIAutomationInvokePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+    UIA_InvokePatternId,
+};
 use windows::Win32::UI::Shell::{
     NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NIM_SETVERSION, NIS_HIDDEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EnumWindows, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, RegisterClassW,
-    RegisterWindowMessageW, SendMessageTimeoutW, SendNotifyMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindowAsync, TranslateMessage, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, HICON,
-    HWND_BROADCAST, HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SW_RESTORE, SW_SHOW,
-    WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_SYSMENU,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
+    SendNotifyMessageW, SetWindowPos, ShowWindowAsync, TranslateMessage, ASFW_ANY, GWL_EXSTYLE,
+    GWL_STYLE, HICON, HWND_BROADCAST, HWND_TOPMOST, MSG, MSGFLT_ALLOW, SMTO_ABORTIFHUNG,
+    SWP_NOACTIVATE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_SYSMENU,
 };
 
 const SHELL_TRAY_SIGNATURE: u32 = 0x3475_3423;
@@ -380,6 +388,9 @@ pub fn start_tray_server(app: AppHandle) {
             None,
         );
 
+        // Allow elevated/UIAccess processes to deliver Shell_NotifyIconW WM_COPYDATA across UIPI
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+
         // Place above Explorer's Shell_TrayWnd in Z-order so FindWindow("Shell_TrayWnd") hits us first
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE);
         PROXY_TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -412,7 +423,9 @@ pub fn stop_tray_server() {
 
 /// Sends a genuine Windows tray click (left, double-left, or right-click native context menu!)
 /// directly to the owning app's tray callback message.
-pub fn click_systray_item(id: &str, button: &str, double_click: bool) -> Result<(), String> {
+/// Returns `Ok(true)` if handled natively by a live tray callback, or `Ok(false)` when the item
+/// is a registry-discovered tray icon so the UI can present Borda's own tray context menu.
+pub fn click_systray_item(id: &str, button: &str, double_click: bool) -> Result<bool, String> {
     let live = {
         let map = LIVE_TRAY_ICONS.lock();
         map.get(id).cloned()
@@ -422,18 +435,28 @@ pub fn click_systray_item(id: &str, button: &str, double_click: bool) -> Result<
         let hwnd = HWND(icon.hwnd as *mut std::ffi::c_void);
         if !unsafe { IsWindow(hwnd).as_bool() } {
             LIVE_TRAY_ICONS.lock().remove(id);
-            return Err("Janela do ícone não está mais ativa".to_string());
+            return Ok(false);
         }
 
         if icon.callback_message == 0 {
-            return activate_systray_item(icon.pid, &icon.exe_path);
+            if button == "right" {
+                return Ok(false);
+            }
+            activate_systray_item(icon.pid, &icon.exe_path)?;
+            return Ok(true);
         }
 
+        let mut pt = POINT::default();
         unsafe {
-            let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
+        }
+
+        let is_right = button == "right";
+        let raw_hwnd = icon.hwnd;
+        let dispatch = move || unsafe {
+            let target_hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
             let _ = AllowSetForegroundWindow(if icon.pid != 0 { icon.pid } else { ASFW_ANY });
-            let _ = SetForegroundWindow(hwnd);
+            focus_window(raw_hwnd);
 
             let xy_wparam = WPARAM((((pt.y as u16) as usize) << 16) | ((pt.x as u16) as usize));
             let is_v4 = icon.version >= 4;
@@ -444,10 +467,10 @@ pub fn click_systray_item(id: &str, button: &str, double_click: bool) -> Result<
                         ((((icon.uid as u16) as usize) << 16) | ((mouse_msg as u16) as usize))
                             as isize,
                     );
-                    let _ = PostMessageW(hwnd, icon.callback_message, xy_wparam, lp);
+                    let _ = PostMessageW(target_hwnd, icon.callback_message, xy_wparam, lp);
                 } else {
                     let _ = PostMessageW(
-                        hwnd,
+                        target_hwnd,
                         icon.callback_message,
                         WPARAM(icon.uid as usize),
                         LPARAM(mouse_msg as isize),
@@ -455,10 +478,14 @@ pub fn click_systray_item(id: &str, button: &str, double_click: bool) -> Result<
                 }
             };
 
-            if button == "right" {
+            if is_right {
                 send_event(WM_RBUTTONDOWN);
                 send_event(WM_RBUTTONUP);
-                send_event(WM_CONTEXTMENU);
+                // Per Shell_NotifyIcon spec, WM_CONTEXTMENU is only sent for NOTIFYICON_VERSION_4;
+                // sending it on v0/v3 icons cancels/re-triggers Win32 TrackPopupMenu!
+                if is_v4 {
+                    send_event(WM_CONTEXTMENU);
+                }
             } else if double_click {
                 send_event(WM_LBUTTONDBLCLK);
             } else {
@@ -468,12 +495,223 @@ pub fn click_systray_item(id: &str, button: &str, double_click: bool) -> Result<
                     send_event(NIN_SELECT);
                 }
             }
+        };
+
+        if is_right {
+            // Brief 55ms delay lets Borda's TOPMOST Control Center dismiss cleanly first
+            // so the native Windows tray popup menu opens unobstructed above the desktop.
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(55));
+                dispatch();
+            });
+        } else {
+            dispatch();
         }
-        return Ok(());
+        return Ok(true);
     }
 
-    // Fallback for registry-detected tray items
-    Err("Ícone não está no proxy ativo".to_string())
+    // Check Windows 11 live XAML Overflow / Tray UI Automation buttons (`uia:<name>`)
+    if let Some(uia_name) = id.strip_prefix("uia:") {
+        let target_name = uia_name.to_string();
+        let is_right = button == "right";
+        if is_right {
+            // Brief 60ms delay lets Borda's TOPMOST Control Center close cleanly first so the
+            // real native Windows tray popup menu opens unobstructed above the desktop!
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let _ = trigger_win11_uia_tray_action(&target_name, true);
+            });
+            return Ok(true);
+        } else if trigger_win11_uia_tray_action(&target_name, false) {
+            return Ok(true);
+        }
+    }
+
+    // Registry-discovered tray item fallback: signal UI to open Borda's compact tray menu
+    Ok(false)
+}
+
+// ── Windows 11 Native XAML System Tray UI Automation Bridge ─────────────────
+// Reads real `NotifyItemIcon` buttons inside Explorer's `TopLevelWindowForOverflowXamlIsland`
+// and `Shell_TrayWnd` (`DesktopWindowContentBridge`), enabling 100% genuine native right-click
+// context menus via `IUIAutomationElement3::ShowContextMenu()` with zero DLL injection!
+
+struct FindClassCtx {
+    target_class: &'static str,
+    found: Vec<HWND>,
+}
+
+unsafe extern "system" fn find_windows_by_class_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut FindClassCtx);
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len > 0 {
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        if cls == ctx.target_class {
+            ctx.found.push(hwnd);
+        }
+    }
+    BOOL(1)
+}
+
+fn find_win11_tray_bridge_hwnds() -> Vec<HWND> {
+    let mut bridges = Vec::new();
+    unsafe {
+        // 1. Overflow XAML Island (holds all hidden tray icons like PowerToys, Figma, Raycast, etc.)
+        let mut ov_ctx = FindClassCtx {
+            target_class: "TopLevelWindowForOverflowXamlIsland",
+            found: Vec::new(),
+        };
+        let _ = EnumWindows(
+            Some(find_windows_by_class_proc),
+            LPARAM(&mut ov_ctx as *mut FindClassCtx as isize),
+        );
+
+        let mut containers = ov_ctx.found;
+
+        // 2. Explorer's primary Shell_TrayWnd (holds any user-pinned visible tray icons)
+        let explorer = find_explorer_tray_hwnd();
+        if !explorer.is_invalid() {
+            containers.push(explorer);
+        }
+
+        for container in containers {
+            let mut br_ctx = FindClassCtx {
+                target_class: "Windows.UI.Composition.DesktopWindowContentBridge",
+                found: Vec::new(),
+            };
+            let _ = EnumChildWindows(
+                container,
+                Some(find_windows_by_class_proc),
+                LPARAM(&mut br_ctx as *mut FindClassCtx as isize),
+            );
+            bridges.extend(br_ctx.found);
+        }
+    }
+    bridges
+}
+
+fn collect_win11_uia_tray_names() -> Vec<String> {
+    let _com = ComGuard::init_mta();
+    let bridges = find_win11_tray_bridge_hwnds();
+    if bridges.is_empty() {
+        return Vec::new();
+    }
+
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+
+    unsafe {
+        let Ok(uia): Result<IUIAutomation, _> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return names;
+        };
+        let Ok(cond) = uia.CreatePropertyCondition(
+            UIA_AutomationIdPropertyId,
+            &VARIANT::from("NotifyItemIcon"),
+        ) else {
+            return names;
+        };
+
+        for bridge in bridges {
+            let Ok(root) = uia.ElementFromHandle(bridge) else {
+                continue;
+            };
+            let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else {
+                continue;
+            };
+            let count = arr.Length().unwrap_or(0);
+            for i in 0..count {
+                let Ok(el) = arr.GetElement(i) else {
+                    continue;
+                };
+                if let Ok(bstr) = el.CurrentName() {
+                    let name = bstr.to_string().trim().to_string();
+                    if !name.is_empty() && seen.insert(name.to_lowercase()) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+    }
+
+    names
+}
+
+fn trigger_win11_uia_tray_action(target_name: &str, right_click: bool) -> bool {
+    let _com = ComGuard::init_mta();
+    let bridges = find_win11_tray_bridge_hwnds();
+    if bridges.is_empty() {
+        return false;
+    }
+
+    let target_lower = target_name.to_lowercase();
+    let target_first = target_lower.lines().next().unwrap_or("").trim().to_string();
+
+    unsafe {
+        let Ok(uia): Result<IUIAutomation, _> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(cond) = uia.CreatePropertyCondition(
+            UIA_AutomationIdPropertyId,
+            &VARIANT::from("NotifyItemIcon"),
+        ) else {
+            return false;
+        };
+
+        let mut matched: Option<IUIAutomationElement> = None;
+
+        'outer: for bridge in bridges {
+            let Ok(root) = uia.ElementFromHandle(bridge) else {
+                continue;
+            };
+            let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else {
+                continue;
+            };
+            let count = arr.Length().unwrap_or(0);
+            for i in 0..count {
+                let Ok(el) = arr.GetElement(i) else {
+                    continue;
+                };
+                let Ok(bstr) = el.CurrentName() else {
+                    continue;
+                };
+                let name = bstr.to_string().trim().to_lowercase();
+                let first = name.lines().next().unwrap_or("").trim();
+                if name == target_lower
+                    || (!target_first.is_empty() && first == target_first)
+                    || (!target_first.is_empty() && name.starts_with(&target_first))
+                {
+                    matched = Some(el);
+                    break 'outer;
+                }
+            }
+        }
+
+        let Some(el) = matched else {
+            return false;
+        };
+
+        if right_click {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if let Ok(el3) = el.cast::<IUIAutomationElement3>() {
+                if el3.ShowContextMenu().is_ok() {
+                    return true;
+                }
+            }
+            false
+        } else if let Ok(unk) = el.GetCurrentPattern(UIA_InvokePatternId) {
+            if let Ok(invoke) = unk.cast::<IUIAutomationInvokePattern>() {
+                return invoke.Invoke().is_ok();
+            }
+            false
+        } else {
+            false
+        }
+    }
 }
 
 // ── Registry Fallback Merge (for apps that ignore TaskbarCreated) ────────────
@@ -619,8 +857,16 @@ pub fn get_systray_items() -> Vec<TrayItem> {
         }
     }
 
-    // 2. Fallback merge from NotifyIconSettings for running apps that didn't re-broadcast yet
+    // 2. Read NotifyIconSettings registry table for metadata (icon, exe_path, pid, tooltip)
+    struct RegTrayEntry {
+        exe_path: String,
+        pid: u32,
+        tooltip: String,
+        name: String,
+    }
     let procs = running_processes_by_basename();
+    let mut reg_entries: Vec<RegTrayEntry> = Vec::new();
+    let mut reg_seen_exes = HashSet::new();
     let base_key_w = wide_null(r"Control Panel\NotifyIconSettings");
     unsafe {
         let mut root_hkey = HKEY::default();
@@ -673,18 +919,15 @@ pub fn get_systray_items() -> Vec<TrayItem> {
                                 } else {
                                     expanded
                                 };
-                                if seen_exes.insert(resolved_exe.to_lowercase()) {
+                                if reg_seen_exes.insert(resolved_exe.to_lowercase()) {
                                     let tooltip = read_reg_string(sub_hkey, "InitialTooltip")
                                         .unwrap_or_else(|| basename.clone());
                                     let name = friendly_name_from_exe(&resolved_exe, &tooltip);
-                                    items.push(TrayItem {
-                                        id: format!("reg:{}", resolved_exe.to_lowercase()),
-                                        name,
-                                        tooltip,
-                                        icon_data_url: get_icon_for_path(&resolved_exe),
+                                    reg_entries.push(RegTrayEntry {
                                         exe_path: resolved_exe,
                                         pid: *pid,
-                                        is_live_tray: false,
+                                        tooltip,
+                                        name,
                                     });
                                 }
                             }
@@ -694,6 +937,83 @@ pub fn get_systray_items() -> Vec<TrayItem> {
                 }
             }
             let _ = RegCloseKey(root_hkey);
+        }
+    }
+
+    // 3. Windows 11 live UIA NotifyItemIcon icons (supports genuine native right-click menus!)
+    let uia_names = collect_win11_uia_tray_names();
+    for uia_name in uia_names {
+        let uia_lower = uia_name.to_lowercase();
+        let uia_first = uia_lower.lines().next().unwrap_or("").trim().to_string();
+
+        // Skip Windows Security clutter unless user explicitly wants it; keep all real apps
+        let matched_reg = reg_entries.iter().find(|r| {
+            let r_tip = r.tooltip.to_lowercase();
+            let r_name = r.name.to_lowercase();
+            let r_stem = Path::new(&r.exe_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            (!r_tip.is_empty() && (uia_lower.contains(&r_tip) || r_tip.contains(&uia_first)))
+                || (!r_name.is_empty()
+                    && (uia_lower.contains(&r_name) || r_name.contains(&uia_first)))
+                || (r_stem.len() >= 3 && uia_lower.contains(&r_stem))
+        });
+
+        let (exe_path, pid, icon_data_url) = if let Some(r) = matched_reg {
+            if !seen_exes.insert(r.exe_path.to_lowercase()) {
+                continue;
+            }
+            (
+                r.exe_path.clone(),
+                r.pid,
+                get_icon_for_path(&r.exe_path),
+            )
+        } else {
+            // Try matching against running processes by first word of tooltip (e.g. "PowerToys", "Raycast")
+            let first_word = uia_first
+                .split(|c: char| !c.is_alphanumeric())
+                .find(|w| w.len() >= 3)
+                .unwrap_or("");
+            if let Some((_, (pid, exe))) = procs.iter().find(|(bname, _)| {
+                !is_ignored_tray_exe(bname)
+                    && !first_word.is_empty()
+                    && bname.contains(first_word)
+            }) {
+                if !exe.is_empty() && !seen_exes.insert(exe.to_lowercase()) {
+                    continue;
+                }
+                (exe.clone(), *pid, get_icon_for_path(exe))
+            } else {
+                (String::new(), 0, None)
+            }
+        };
+
+        let display_name = friendly_name_from_exe(&exe_path, &uia_name);
+        items.push(TrayItem {
+            id: format!("uia:{}", uia_name),
+            name: display_name,
+            tooltip: uia_name,
+            exe_path,
+            pid,
+            icon_data_url,
+            is_live_tray: true,
+        });
+    }
+
+    // 4. Add any remaining registry-detected tray apps not yet represented
+    for r in reg_entries {
+        if seen_exes.insert(r.exe_path.to_lowercase()) {
+            items.push(TrayItem {
+                id: format!("reg:{}", r.exe_path.to_lowercase()),
+                name: r.name,
+                tooltip: r.tooltip,
+                icon_data_url: get_icon_for_path(&r.exe_path),
+                exe_path: r.exe_path,
+                pid: r.pid,
+                is_live_tray: false,
+            });
         }
     }
 
@@ -777,7 +1097,19 @@ pub fn close_systray_item(pid: u32, _exe_path: &str) -> Result<(), String> {
         }
         return Ok(());
     }
-    Err("Nenhuma janela fechável encontrada para este item".to_string())
+    // Headless background tray app: cleanly terminate the process when explicitly closed
+    if pid != 0 && pid != std::process::id() {
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let res = TerminateProcess(handle, 0);
+                let _ = CloseHandle(handle);
+                if res.is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err("Não foi possível encerrar este aplicativo da bandeja".to_string())
 }
 
 pub fn open_native_tray_overflow() {

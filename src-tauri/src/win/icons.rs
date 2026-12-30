@@ -157,6 +157,7 @@ fn extract_shell_item_icon(parsing_name: &str) -> Option<String> {
                 SIZE { cx: 48, cy: 48 },
                 SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
             )
+            .or_else(|_| factory.GetImage(SIZE { cx: 48, cy: 48 }, SIIGBF_BIGGERSIZEOK))
             .ok()?;
         let res = hbitmap_to_png_data_url(hbm);
         let _ = DeleteObject(hbm);

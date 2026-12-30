@@ -44,6 +44,9 @@ export interface BordaConfig {
   ccShowTelemetry: boolean;
   ccShowPower: boolean;
   checkUpdatesOnStartup: boolean;
+  launcherEnabled: boolean;
+  launcherMode: "welded" | "floating";
+  clipboardHistoryEnabled: boolean;
 }
 
 export const DEFAULT_CONFIG: BordaConfig = {
@@ -77,6 +80,9 @@ export const DEFAULT_CONFIG: BordaConfig = {
   ccShowTelemetry: true,
   ccShowPower: true,
   checkUpdatesOnStartup: true,
+  launcherEnabled: true,
+  launcherMode: "welded",
+  clipboardHistoryEnabled: true,
 };
 
 export interface WindowInfo {
@@ -200,8 +206,36 @@ export interface NotificationsState {
 }
 
 export interface HotkeyPayload {
-  action: "toggle-control-center" | "toggle-notifications" | "activate-index" | string;
+  action:
+    | "toggle-control-center"
+    | "toggle-notifications"
+    | "toggle-launcher"
+    | "toggle-clipboard"
+    | "activate-index"
+    | string;
   index?: number | null;
+}
+
+export interface ClipboardItem {
+  id: string;
+  kind: "text" | "image" | string;
+  text?: string | null;
+  preview: string;
+  imageThumbDataUrl?: string | null;
+  imageWidth?: number | null;
+  imageHeight?: number | null;
+  pinned: boolean;
+  timestampMs: number;
+}
+
+export interface LauncherApp {
+  id: string;
+  name: string;
+  exePath: string;
+  args?: string | null;
+  iconDataUrl?: string | null;
+  launchCount: number;
+  lastUsedMs: number;
 }
 
 export interface BatteryState {
@@ -264,4 +298,6 @@ export interface VisibilityPayload {
 export type ActivePanel =
   | null
   | { type: "calendar" }
-  | { type: "control-center" };
+  | { type: "control-center" }
+  | { type: "launcher"; floating: boolean }
+  | { type: "clipboard"; floating: boolean };

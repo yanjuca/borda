@@ -107,9 +107,9 @@ const ToggleCard: React.FC<{
     className="borda-card-interactive rounded-2xl px-4 py-3 flex items-center justify-between gap-4 w-full text-left cursor-pointer"
   >
     <div className="min-w-0">
-      <div className="text-[13px] font-medium text-zinc-100">{label}</div>
+      <div className="text-[14.5px] font-medium text-zinc-100">{label}</div>
       {desc && (
-        <div className="text-[11.5px] text-zinc-500 mt-0.5 leading-snug">
+        <div className="text-[13px] text-zinc-400 mt-0.5 leading-snug">
           {desc}
         </div>
       )}
@@ -144,12 +144,12 @@ const SliderCard: React.FC<{
   <div className="borda-card rounded-2xl px-4 py-3 flex flex-col gap-2.5">
     <div className="flex items-center justify-between gap-3">
       <div>
-        <div className="text-[13px] font-medium text-zinc-100">{label}</div>
+        <div className="text-[14.5px] font-medium text-zinc-100">{label}</div>
         {desc && (
-          <div className="text-[11.5px] text-zinc-500 mt-0.5">{desc}</div>
+          <div className="text-[13px] text-zinc-400 mt-0.5">{desc}</div>
         )}
       </div>
-      <span className="text-[12px] font-semibold text-white tabular-nums px-2 py-0.5 rounded-lg bg-black border border-[#1d1d22]">
+      <span className="text-[13px] font-semibold text-white tabular-nums px-2.5 py-0.5 rounded-lg bg-black border border-[#1d1d22]">
         {valueLabel}
       </span>
     </div>
@@ -309,15 +309,15 @@ export const SettingsApp: React.FC = () => {
           <div className="w-6 h-6 rounded-lg borda-accent-solid flex items-center justify-center">
             <Sliders size={14} weight="bold" />
           </div>
-          <span className="font-display text-[21px] leading-none text-white">
+          <span className="font-display text-[22px] leading-none text-white">
             Borda
           </span>
-          <span className="text-[11.5px] text-zinc-500">Personalização</span>
+          <span className="text-[13px] text-zinc-400">Personalização</span>
         </div>
 
         <div className="flex items-center gap-2">
           <span
-            className={`text-[11px] px-2.5 py-0.5 rounded-full transition-opacity duration-200 ${
+            className={`text-[12.5px] px-2.5 py-0.5 rounded-full transition-opacity duration-200 ${
               savedPulse
                 ? "opacity-100 bg-emerald-500/15 text-emerald-300"
                 : "opacity-0"
@@ -361,7 +361,7 @@ export const SettingsApp: React.FC = () => {
                   key={id}
                   type="button"
                   onClick={() => setActiveSection(id)}
-                  className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[12.5px] font-medium transition-colors cursor-pointer text-left ${
+                  className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[14px] font-medium transition-colors cursor-pointer text-left ${
                     active
                       ? "borda-accent-solid"
                       : "text-zinc-400 hover:text-white hover:bg-white/[0.05]"
@@ -375,7 +375,7 @@ export const SettingsApp: React.FC = () => {
           </nav>
 
           <div className="borda-card rounded-2xl p-3 flex flex-col gap-2">
-            <div className="flex items-center justify-between text-[11px] text-zinc-500 px-0.5">
+            <div className="flex items-center justify-between text-[12.5px] text-zinc-400 px-0.5">
               <span>Formato ativo</span>
               <span className="text-zinc-200 font-medium">
                 {config.mode === "pill" ? "Pílula" : "Barra Colada"}
@@ -386,7 +386,7 @@ export const SettingsApp: React.FC = () => {
               onClick={() =>
                 update({ mode: config.mode === "pill" ? "docked" : "pill" })
               }
-              className="w-full py-1.5 px-2.5 rounded-xl bg-black border border-[#1f1f25] hover:border-[#32323c] text-[11.5px] font-medium text-zinc-100 cursor-pointer transition-colors"
+              className="w-full py-2 px-2.5 rounded-xl bg-black border border-[#1f1f25] hover:border-[#32323c] text-[13px] font-medium text-zinc-100 cursor-pointer transition-colors"
             >
               Alternar para {config.mode === "pill" ? "Barra Colada" : "Pílula"}
             </button>
@@ -401,19 +401,19 @@ export const SettingsApp: React.FC = () => {
                   <h1 className="font-display text-[30px] leading-none text-white">
                     Geral e Posição
                   </h1>
-                  <p className="text-[12.5px] text-zinc-400 mt-1.5">
+                  <p className="text-[14px] text-zinc-400 mt-1.5">
                     Defina onde o Borda fica ancorado e como ele substitui a
                     taskbar e os atalhos do Windows.
                   </p>
                 </div>
 
                 <div className="borda-card rounded-2xl p-4 flex flex-col gap-3">
-                  <div className="text-[13px] font-medium text-zinc-100">
+                  <div className="text-[14.5px] font-medium text-zinc-100">
                     Borda da Tela
                   </div>
 
                   <div className="relative h-[132px] rounded-2xl bg-black border border-[#19191e] overflow-hidden flex items-center justify-center">
-                    <div className="text-[11px] text-zinc-600">
+                    <div className="text-[12.5px] text-zinc-500">
                       Prévia de ancoragem (
                       {config.mode === "pill" ? "Pílula" : "Barra Colada"})
                     </div>
@@ -450,7 +450,7 @@ export const SettingsApp: React.FC = () => {
                           key={id}
                           type="button"
                           onClick={() => update({ edge: id })}
-                          className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-[12px] font-medium transition-colors cursor-pointer ${
+                          className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-[13.5px] font-medium transition-colors cursor-pointer ${
                             active
                               ? "borda-accent-solid"
                               : "bg-black border border-[#1d1d22] text-zinc-300 hover:border-[#2e2e36] hover:text-white"
@@ -465,7 +465,7 @@ export const SettingsApp: React.FC = () => {
                 </div>
 
                 <div className="borda-card rounded-2xl p-4 flex flex-col gap-3">
-                  <div className="text-[13px] font-medium text-zinc-100">
+                  <div className="text-[14.5px] font-medium text-zinc-100">
                     Formato da Barra
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
@@ -495,10 +495,10 @@ export const SettingsApp: React.FC = () => {
                               : "bg-black border border-[#19191e] hover:border-[#2a2a32]"
                           }`}
                         >
-                          <div className="text-[13px] font-semibold text-white">
+                          <div className="text-[14.5px] font-semibold text-white">
                             {m.title}
                           </div>
-                          <div className="text-[11.5px] text-zinc-400 mt-1 leading-snug">
+                          <div className="text-[13px] text-zinc-400 mt-1 leading-snug">
                             {m.desc}
                           </div>
                         </button>
@@ -525,6 +525,62 @@ export const SettingsApp: React.FC = () => {
                     desc="Suprime a taskbar nativa em 0 ms, registra AppBar oficial e assume a bandeja"
                     checked={config.hideNativeTaskbar}
                     onChange={(v) => update({ hideNativeTaskbar: v })}
+                  />
+                  <ToggleCard
+                    label="Command Palette na tecla Win"
+                    desc="Abre o lançador do Borda ao tocar Win isolado (mantém Win+E, Win+D, Win+Shift+S e demais atalhos intactos)"
+                    checked={config.launcherEnabled}
+                    onChange={(v) => update({ launcherEnabled: v })}
+                  />
+                  {config.launcherEnabled && (
+                    <div className="borda-card rounded-2xl p-4 flex flex-col gap-2.5">
+                      <div className="text-[14.5px] font-medium text-zinc-100">
+                        Estilo da Command Palette
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {(
+                          [
+                            {
+                              id: "welded",
+                              title: "Soldada na barra",
+                              desc: "Nasce grudada no Borda e flutua no centro quando a barra estiver oculta.",
+                            },
+                            {
+                              id: "floating",
+                              title: "Flutuante no centro",
+                              desc: "Abre sempre centralizada na tela, estilo Raycast.",
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const active = config.launcherMode === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => update({ launcherMode: opt.id })}
+                              className={`p-3 rounded-xl text-left transition-colors cursor-pointer ${
+                                active
+                                  ? "borda-accent-tile"
+                                  : "bg-black border border-[#19191e] hover:border-[#2a2a32]"
+                              }`}
+                            >
+                              <div className="text-[14px] font-semibold text-white">
+                                {opt.title}
+                              </div>
+                              <div className="text-[12.5px] text-zinc-400 mt-0.5 leading-snug">
+                                {opt.desc}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  <ToggleCard
+                    label="Histórico do Clipboard (Win+V)"
+                    desc="Salva textos e imagens copiadas (ignora senhas automaticamente) e cola com Enter ao pressionar Win+V"
+                    checked={config.clipboardHistoryEnabled}
+                    onChange={(v) => update({ clipboardHistoryEnabled: v })}
                   />
                   <ToggleCard
                     label="Substituir atalhos nativos (Win+A, Win+N, Win+1..9)"
@@ -602,7 +658,7 @@ export const SettingsApp: React.FC = () => {
                               ))}
                             </div>
                           </div>
-                          <span className="text-[11px] text-zinc-400 leading-snug">
+                          <span className="text-[12.5px] text-zinc-400 leading-snug">
                             {preset.description}
                           </span>
                         </button>
@@ -614,14 +670,14 @@ export const SettingsApp: React.FC = () => {
                 <div className="borda-card rounded-2xl p-4 flex flex-col gap-3">
                   <div className="flex items-center justify-between">
                     <div>
-                      <div className="text-[13px] font-medium text-zinc-100">
+                      <div className="text-[14.5px] font-medium text-zinc-100">
                         Cor de Destaque
                       </div>
-                      <div className="text-[11.5px] text-zinc-500 mt-0.5">
+                      <div className="text-[13px] text-zinc-400 mt-0.5">
                         Usada em estados ativos, sliders, seleção e indicadores
                       </div>
                     </div>
-                    <label className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-black border border-[#1f1f25] hover:border-[#32323c] cursor-pointer text-[11.5px] tabular-nums">
+                    <label className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-black border border-[#1f1f25] hover:border-[#32323c] cursor-pointer text-[13px] tabular-nums">
                       <span
                         style={{ backgroundColor: config.accentColor }}
                         className="w-3.5 h-3.5 rounded-full border border-white/20"
@@ -664,7 +720,7 @@ export const SettingsApp: React.FC = () => {
                 </div>
 
                 <div className="borda-card rounded-2xl p-4 flex flex-col gap-3">
-                  <div className="text-[13px] font-medium text-zinc-100">
+                  <div className="text-[14.5px] font-medium text-zinc-100">
                     Tamanho dos Ícones
                   </div>
                   <div className="grid grid-cols-3 gap-2">
@@ -679,7 +735,7 @@ export const SettingsApp: React.FC = () => {
                         key={s.id}
                         type="button"
                         onClick={() => update({ pillScale: s.id })}
-                        className={`py-2 px-3 rounded-xl text-[12px] font-medium cursor-pointer transition-colors ${
+                        className={`py-2 px-3 rounded-xl text-[13.5px] font-medium cursor-pointer transition-colors ${
                           config.pillScale === s.id
                             ? "borda-accent-solid"
                             : "bg-black border border-[#1d1d22] text-zinc-300 hover:border-[#2e2e36]"
@@ -735,7 +791,7 @@ export const SettingsApp: React.FC = () => {
                   <h1 className="font-display text-[30px] leading-none text-white">
                     Barra e Relógio
                   </h1>
-                  <p className="text-[12.5px] text-zinc-400 mt-1.5">
+                  <p className="text-[14px] text-zinc-400 mt-1.5">
                     Configure as extremidades da barra, o formato do relógio e o
                     indicador de apps abertos.
                   </p>
@@ -769,7 +825,7 @@ export const SettingsApp: React.FC = () => {
                 </div>
 
                 <div className="borda-card rounded-2xl p-4 flex flex-col gap-3">
-                  <div className="text-[13px] font-medium text-zinc-100">
+                  <div className="text-[14.5px] font-medium text-zinc-100">
                     Estilo do Indicador de App Aberto
                   </div>
                   <div className="grid grid-cols-3 gap-2">
@@ -782,7 +838,7 @@ export const SettingsApp: React.FC = () => {
                         key={st.id}
                         type="button"
                         onClick={() => update({ indicatorStyle: st.id })}
-                        className={`py-2.5 px-3 rounded-xl text-[12px] font-medium cursor-pointer transition-colors ${
+                        className={`py-2.5 px-3 rounded-xl text-[13.5px] font-medium cursor-pointer transition-colors ${
                           config.indicatorStyle === st.id
                             ? "borda-accent-solid"
                             : "bg-black border border-[#1d1d22] text-zinc-300 hover:border-[#2e2e36]"
@@ -802,14 +858,14 @@ export const SettingsApp: React.FC = () => {
                   <h1 className="font-display text-[30px] leading-none text-white">
                     Control Center
                   </h1>
-                  <p className="text-[12.5px] text-zinc-400 mt-1.5">
+                  <p className="text-[14px] text-zinc-400 mt-1.5">
                     Personalize a navegação por abas e quais controles rápidos
                     aparecem no painel (Win + A).
                   </p>
                 </div>
 
                 <div className="borda-card rounded-2xl p-4 flex flex-col gap-3">
-                  <div className="text-[13px] font-medium text-zinc-100">
+                  <div className="text-[14.5px] font-medium text-zinc-100">
                     Orientação dos Painéis
                   </div>
                   <div className="grid grid-cols-3 gap-2">
@@ -822,7 +878,7 @@ export const SettingsApp: React.FC = () => {
                         key={m.id}
                         type="button"
                         onClick={() => update({ panelLayout: m.id })}
-                        className={`py-2 px-3 rounded-xl text-[12px] font-medium cursor-pointer transition-colors ${
+                        className={`py-2 px-3 rounded-xl text-[13.5px] font-medium cursor-pointer transition-colors ${
                           (config.panelLayout || "auto") === m.id
                             ? "borda-accent-solid"
                             : "bg-black border border-[#1d1d22] text-zinc-300 hover:border-[#2e2e36]"
@@ -835,7 +891,7 @@ export const SettingsApp: React.FC = () => {
                 </div>
 
                 <div className="borda-card rounded-2xl p-4 flex flex-col gap-3">
-                  <div className="text-[13px] font-medium text-zinc-100">
+                  <div className="text-[14.5px] font-medium text-zinc-100">
                     Modo da Barra de Abas
                   </div>
                   <div className="grid grid-cols-3 gap-2">
@@ -848,7 +904,7 @@ export const SettingsApp: React.FC = () => {
                         key={m.id}
                         type="button"
                         onClick={() => update({ controlCenterTabs: m.id })}
-                        className={`py-2 px-3 rounded-xl text-[12px] font-medium cursor-pointer transition-colors ${
+                        className={`py-2 px-3 rounded-xl text-[13.5px] font-medium cursor-pointer transition-colors ${
                           config.controlCenterTabs === m.id
                             ? "borda-accent-solid"
                             : "bg-black border border-[#1d1d22] text-zinc-300 hover:border-[#2e2e36]"
@@ -901,7 +957,7 @@ export const SettingsApp: React.FC = () => {
                   <h1 className="font-display text-[30px] leading-none text-white">
                     Sistema e Sobre
                   </h1>
-                  <p className="text-[12.5px] text-zinc-400 mt-1.5">
+                  <p className="text-[14px] text-zinc-400 mt-1.5">
                     Atualizações do Borda, arquivo de configuração e restauração
                     segura da taskbar do Windows.
                   </p>
@@ -910,10 +966,10 @@ export const SettingsApp: React.FC = () => {
                 <div className="borda-card rounded-2xl p-4 flex flex-col gap-3">
                   <div className="flex items-center justify-between gap-3">
                     <div>
-                      <div className="font-display text-[22px] leading-none text-white">
+                      <div className="font-display text-[23px] leading-none text-white">
                         Borda Shell
                       </div>
-                      <div className="text-[12px] text-zinc-500 mt-1 tabular-nums">
+                      <div className="text-[13.5px] text-zinc-400 mt-1 tabular-nums">
                         v{appVersion} · Tauri v2 + Rust Win32 + React
                       </div>
                     </div>
@@ -922,7 +978,7 @@ export const SettingsApp: React.FC = () => {
                       type="button"
                       disabled={checkingUpdate}
                       onClick={() => handleCheckUpdate(appVersion)}
-                      className="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] flex items-center gap-2 text-[12px] font-medium text-zinc-100 cursor-pointer disabled:opacity-50 transition-colors shrink-0"
+                      className="px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] flex items-center gap-2 text-[13.5px] font-medium text-zinc-100 cursor-pointer disabled:opacity-50 transition-colors shrink-0"
                     >
                       <ArrowsClockwise
                         size={14}

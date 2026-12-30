@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use win::audio::AudioState;
+use win::clipboard::ClipboardItem;
 use win::hit_test::{HitTestState, RectF};
+use win::launcher::LauncherApp;
 use win::media::MediaState;
 use win::network::{NetworkState, WifiNetwork};
 use win::notifications::NotificationsState;
@@ -21,6 +23,8 @@ use windows::Win32::System::Console::SetConsoleCtrlHandler;
 
 const DOCKED_THICKNESS_HORIZONTAL: f64 = 46.0;
 const DOCKED_THICKNESS_VERTICAL: f64 = 52.0;
+// Overlap the 2.5 logical px DWM maximized-window edge seam so zero wallpaper sliver peeks through
+const DOCKED_WORKAREA_OVERLAP_LOGICAL: f64 = 2.5;
 
 struct AppState {
     config: Mutex<BordaConfig>,
@@ -35,6 +39,11 @@ fn docked_thickness_logical(edge: Edge) -> f64 {
         Edge::Top | Edge::Bottom => DOCKED_THICKNESS_HORIZONTAL,
         Edge::Left | Edge::Right => DOCKED_THICKNESS_VERTICAL,
     }
+}
+
+fn docked_workarea_thickness_px(edge: Edge, scale_factor: f64) -> i32 {
+    let logical = (docked_thickness_logical(edge) - DOCKED_WORKAREA_OVERLAP_LOGICAL).max(24.0);
+    (logical * scale_factor).floor() as i32
 }
 
 fn apply_shell_layout(app: &AppHandle, state: &AppState) {
@@ -53,6 +62,9 @@ fn apply_shell_layout(app: &AppHandle, state: &AppState) {
 
     win::taskbar::set_native_taskbar_visible(!cfg.hide_native_taskbar);
     win::hotkeys::set_override_hotkeys(cfg.override_hotkeys);
+    win::hotkeys::set_launcher_enabled(cfg.launcher_enabled);
+    win::hotkeys::set_clipboard_enabled(cfg.clipboard_history_enabled);
+    win::clipboard::set_clipboard_history_enabled(cfg.clipboard_history_enabled);
 
     if cfg.hide_native_taskbar {
         win::systray::start_tray_server(app.clone());
@@ -78,8 +90,7 @@ fn apply_shell_layout(app: &AppHandle, state: &AppState) {
 
     match cfg.mode {
         BarMode::Docked => {
-            let thickness_px =
-                (docked_thickness_logical(cfg.edge) * monitor.scale_factor).round() as i32;
+            let thickness_px = docked_workarea_thickness_px(cfg.edge, monitor.scale_factor);
             win::taskbar::reserve_appbar(
                 cfg.edge,
                 thickness_px,
@@ -165,6 +176,9 @@ fn update_config(
     config::save_config(&cfg)?;
     *state.config.lock() = cfg.clone();
     win::hotkeys::set_override_hotkeys(cfg.override_hotkeys);
+    win::hotkeys::set_launcher_enabled(cfg.launcher_enabled);
+    win::hotkeys::set_clipboard_enabled(cfg.clipboard_history_enabled);
+    win::clipboard::set_clipboard_history_enabled(cfg.clipboard_history_enabled);
 
     if layout_changed {
         apply_shell_layout(&app, &state);
@@ -320,6 +334,124 @@ fn report_interactive_rects(
     }
     ht.has_open_panel = has_open_panel;
     ht.interactive_rects = rects;
+}
+
+// ── Command Palette (Launcher) Commands ──────────────────────────────────────
+
+#[tauri::command]
+async fn get_launcher_items(force_refresh: bool) -> Vec<LauncherApp> {
+    tauri::async_runtime::spawn_blocking(move || win::launcher::get_launcher_items(force_refresh))
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn get_launcher_icon(exe_path: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || win::launcher::get_launcher_icon(&exe_path))
+        .await
+        .ok()
+        .flatten()
+}
+
+#[tauri::command]
+fn record_app_usage(app_id: String) {
+    win::launcher::record_app_usage(&app_id);
+}
+
+// ── Clipboard History Commands (Win + V) ─────────────────────────────────────
+
+#[tauri::command]
+fn get_clipboard_history() -> Vec<ClipboardItem> {
+    win::clipboard::get_clipboard_history()
+}
+
+#[tauri::command]
+fn paste_clipboard_item(id: String, auto_paste: bool) -> Result<(), String> {
+    win::clipboard::paste_clipboard_item(&id, auto_paste)
+}
+
+#[tauri::command]
+fn toggle_pin_clipboard_item(id: String) -> Vec<ClipboardItem> {
+    win::clipboard::toggle_pin_clipboard_item(&id)
+}
+
+#[tauri::command]
+fn delete_clipboard_item(id: String) -> Vec<ClipboardItem> {
+    win::clipboard::delete_clipboard_item(&id)
+}
+
+#[tauri::command]
+fn clear_clipboard_history() -> Vec<ClipboardItem> {
+    win::clipboard::clear_clipboard_history()
+}
+
+#[tauri::command]
+fn set_launcher_window_mode(
+    focusable: bool,
+    floating_overlay: bool,
+    restore_prev_focus: bool,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) {
+    let hwnd = state.borda_hwnd.load(Ordering::SeqCst);
+    let (prev_floating, edge, monitor, should_restore_ct) = {
+        let mut ht = state.hit_test.lock();
+        let prev = ht.floating_overlay;
+        ht.floating_overlay = floating_overlay;
+        if focusable {
+            ht.has_open_panel = true;
+            ht.panel_opened_at = Some(Instant::now());
+            ht.click_through = false;
+        } else if !floating_overlay {
+            // Clear panel open flag when floating overlay finishes closing so Intellihide
+            // NEVER pulls a hidden taskbar back up into view after dismissing the launcher!
+            ht.has_open_panel = false;
+            ht.panel_opened_at = None;
+        }
+        if floating_overlay != prev {
+            if floating_overlay {
+                ht.canvas_x = ht.monitor.x;
+                ht.canvas_y = ht.monitor.y;
+                ht.canvas_w = ht.monitor.width;
+                ht.canvas_h = ht.monitor.height;
+            } else {
+                let (cx, cy, cw, ch) =
+                    win::hit_test::compute_canvas_for_edge(ht.edge, &ht.monitor);
+                ht.canvas_x = cx;
+                ht.canvas_y = cy;
+                ht.canvas_w = cw;
+                ht.canvas_h = ch;
+            }
+        }
+        let restore_ct = !focusable && !floating_overlay && !ht.currently_visible;
+        if restore_ct {
+            ht.click_through = true;
+        }
+        (prev, ht.edge, ht.monitor, restore_ct)
+    };
+
+    if floating_overlay != prev_floating {
+        if floating_overlay {
+            win::hit_test::position_canvas_rect(
+                &app,
+                hwnd,
+                monitor.x,
+                monitor.y,
+                monitor.width,
+                monitor.height,
+            );
+        } else {
+            let _ = win::hit_test::position_canvas_for_edge(&app, hwnd, edge, &monitor);
+        }
+    }
+
+    if focusable {
+        win::hit_test::set_click_through(&app, false);
+        win::hit_test::keep_topmost(hwnd);
+    } else if should_restore_ct {
+        win::hit_test::set_click_through(&app, true);
+    }
+    win::hit_test::set_window_focusable(hwnd, focusable, restore_prev_focus);
 }
 
 // ── Window Management Commands ───────────────────────────────────────────────
@@ -553,14 +685,15 @@ fn click_systray_item(
     double_click: bool,
     pid: u32,
     exe_path: String,
-) -> Result<(), String> {
-    if win::systray::click_systray_item(&id, &button, double_click).is_ok() {
-        return Ok(());
+) -> Result<bool, String> {
+    if win::systray::click_systray_item(&id, &button, double_click)? {
+        return Ok(true);
     }
     if button == "left" {
-        return win::systray::activate_systray_item(pid, &exe_path);
+        win::systray::activate_systray_item(pid, &exe_path)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[tauri::command]
@@ -673,17 +806,18 @@ fn start_shell_watcher(
             if last_taskbar_guard.elapsed() >= Duration::from_millis(900) {
                 last_taskbar_guard = Instant::now();
 
-                let (mut monitor, edge, is_fullscreen) = {
+                let (mut monitor, edge, is_fullscreen, floating_overlay) = {
                     let ht = hit_test.lock();
-                    (ht.monitor, ht.edge, ht.is_fullscreen)
+                    (ht.monitor, ht.edge, ht.is_fullscreen, ht.floating_overlay)
                 };
 
                 let fresh_mon = win::taskbar::get_primary_monitor_bounds(borda_hwnd);
-                if fresh_mon.x != monitor.x
-                    || fresh_mon.y != monitor.y
-                    || fresh_mon.width != monitor.width
-                    || fresh_mon.height != monitor.height
-                    || (fresh_mon.scale_factor - monitor.scale_factor).abs() > 0.01
+                if !floating_overlay
+                    && (fresh_mon.x != monitor.x
+                        || fresh_mon.y != monitor.y
+                        || fresh_mon.width != monitor.width
+                        || fresh_mon.height != monitor.height
+                        || (fresh_mon.scale_factor - monitor.scale_factor).abs() > 0.01)
                 {
                     monitor = fresh_mon;
                     let (cx, cy, cw, ch) =
@@ -702,13 +836,16 @@ fn start_shell_watcher(
                         win::taskbar::expand_work_area_full(&monitor);
                     } else {
                         let thickness_px =
-                            (docked_thickness_logical(edge) * monitor.scale_factor).round() as i32;
+                            docked_workarea_thickness_px(edge, monitor.scale_factor);
                         win::taskbar::apply_docked_work_area(edge, thickness_px, &monitor);
                     }
                 }
 
                 // Never cover native Windows Start Menu, Search, Quick Settings, or Alt+Tab
-                if !is_fullscreen && !win::windows::is_foreground_shell_overlay() {
+                // (but keep floating Command Palette visibly topmost even over fullscreen apps!)
+                if (!is_fullscreen || floating_overlay)
+                    && !win::windows::is_foreground_shell_overlay()
+                {
                     win::hit_test::keep_topmost(borda_hwnd);
                 }
             }
@@ -754,15 +891,28 @@ pub fn run() {
             state.borda_hwnd.store(hwnd_val, Ordering::SeqCst);
             state.hit_test.lock().borda_hwnd = hwnd_val;
 
-            let (autostart, override_hotkeys) = {
+            let (autostart, override_hotkeys, launcher_enabled, clipboard_enabled) = {
                 let c = state.config.lock();
-                (c.autostart, c.override_hotkeys)
+                (
+                    c.autostart,
+                    c.override_hotkeys,
+                    c.launcher_enabled,
+                    c.clipboard_history_enabled,
+                )
             };
             let _ = config::apply_autostart(autostart);
 
             apply_shell_layout(app.handle(), &state);
 
-            win::hotkeys::start_hotkey_hook(app.handle().clone(), override_hotkeys);
+            win::launcher::prewarm_index_async();
+            win::clipboard::start_clipboard_listener(app.handle().clone(), clipboard_enabled);
+            win::hotkeys::start_hotkey_hook(
+                app.handle().clone(),
+                hwnd_val,
+                override_hotkeys,
+                launcher_enabled,
+                clipboard_enabled,
+            );
             win::hit_test::start_hit_test_loop(app.handle().clone(), Arc::clone(&state.hit_test));
             start_shell_watcher(
                 app.handle().clone(),
@@ -785,6 +935,15 @@ pub fn run() {
             open_settings_window,
             get_monitor_bounds,
             report_interactive_rects,
+            get_launcher_items,
+            get_launcher_icon,
+            record_app_usage,
+            get_clipboard_history,
+            paste_clipboard_item,
+            toggle_pin_clipboard_item,
+            delete_clipboard_item,
+            clear_clipboard_history,
+            set_launcher_window_mode,
             get_windows_snapshot,
             focus_or_toggle_window,
             focus_window,
@@ -829,7 +988,12 @@ pub fn run() {
 
     app.run(|_app_handle, event| {
         if let RunEvent::Exit = event {
+            win::hotkeys::shutdown_hotkey_hook();
             restore_windows_shell();
         }
     });
+}
+
+pub fn run_hotkey_helper() {
+    win::hotkeys::run_hotkey_helper_from_args();
 }

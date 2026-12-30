@@ -1,8 +1,10 @@
 pub mod audio;
+pub mod clipboard;
 pub mod com;
 pub mod hit_test;
 pub mod hotkeys;
 pub mod icons;
+pub mod launcher;
 pub mod media;
 pub mod network;
 pub mod notifications;

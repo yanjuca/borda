@@ -1,6 +1,6 @@
 [package]
 name = "borda"
-version = "0.2.0"
+version = "0.3.0"
 description = "Borda — Substituto compacto, tátil e elástico da barra de tarefas do Windows"
 authors = ["Yan Jucá"]
 edition = "2021"
@@ -55,6 +55,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",

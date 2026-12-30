@@ -76,6 +76,7 @@ interface ControlCenterPanelProps {
     item: TrayItem,
     button: "left" | "right",
     doubleClick?: boolean,
+    coords?: { x: number; y: number },
   ) => void;
   onCloseTray: (item: TrayItem) => void;
   onRefreshTray: () => void;
@@ -306,7 +307,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
   const telemetry = system?.telemetry;
 
   return (
-    <div className="relative borda-abyss-bg rounded-[inherit] w-[344px] max-w-[calc(100vw-32px)] px-4 pt-4 pb-3.5 flex flex-col">
+    <div className="relative borda-abyss-bg rounded-[inherit] w-full min-w-[364px] max-w-[calc(100vw-32px)] px-4 pt-4 pb-3.5 flex flex-col">
       <AbyssBackdrop weldEdge={config.edge} />
       {/* ── 1. Flat Media Player right at the top (collapses cleanly with 0px gap jump) ── */}
       <CollapsibleDrawer open={Boolean(media?.available)} spacingClass="pb-4">
@@ -321,10 +322,10 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
             )}
 
             <div className="min-w-0 flex-1">
-              <div className="font-display font-medium text-[16px] leading-tight text-white truncate">
+              <div className="font-display font-medium text-[17.5px] leading-tight text-white truncate">
                 {media.title || "Sem título"}
               </div>
-              <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+              <div className="text-[13px] text-zinc-400 truncate mt-0.5">
                 {media.artist || media.sourceApp}
               </div>
             </div>
@@ -401,15 +402,15 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
             </button>
             <div className="min-w-0 flex-1">
               <div
-                className={`text-[12.5px] font-semibold truncate leading-tight ${
+                className={`text-[14px] font-semibold truncate leading-tight ${
                   wifiActive ? "text-black" : "text-zinc-200"
                 }`}
               >
                 {network?.connectionType === "ethernet" ? "Ethernet" : "Wi-Fi"}
               </div>
               <div
-                className={`text-[10.5px] truncate mt-0.5 ${
-                  wifiActive ? "text-black/60" : "text-zinc-500"
+                className={`text-[12px] truncate mt-0.5 ${
+                  wifiActive ? "text-black/65" : "text-zinc-400"
                 }`}
               >
                 {connectedWifiSsid
@@ -464,15 +465,15 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
               </button>
               <div className="min-w-0 flex-1">
                 <div
-                  className={`text-[12.5px] font-semibold truncate leading-tight ${
+                  className={`text-[14px] font-semibold truncate leading-tight ${
                     btOn ? "text-black" : "text-zinc-200"
                   }`}
                 >
                   Bluetooth
                 </div>
                 <div
-                  className={`text-[10.5px] truncate mt-0.5 ${
-                    btOn ? "text-black/60" : "text-zinc-500"
+                  className={`text-[12px] truncate mt-0.5 ${
+                    btOn ? "text-black/65" : "text-zinc-400"
                   }`}
                 >
                   {!bt?.available
@@ -498,7 +499,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
         {/* Inline Accordion Drawers for Wi-Fi OR Bluetooth (0px unmount step!) */}
         <CollapsibleDrawer open={drawer === "wifi"} spacingClass="pt-2">
           <div className="rounded-2xl bg-[#0a0a0d] p-3 flex flex-col gap-2.5">
-            <div className="flex items-center justify-between gap-2 text-[10.5px] tabular-nums text-zinc-400">
+            <div className="flex items-center justify-between gap-2 text-[12px] tabular-nums text-zinc-400">
               <div className="flex items-center gap-2 min-w-0 truncate">
                 <span className="text-zinc-200">{network?.ipv4 ?? "—"}</span>
                 {network && network.linkSpeedMbps > 0 && (
@@ -535,13 +536,13 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
             </div>
 
             {wifiError && (
-              <div className="text-[10.5px] text-amber-300 px-1">
+              <div className="text-[12px] text-amber-300 px-1">
                 {wifiError}
               </div>
             )}
 
             {wifiNetworks.length > 0 ? (
-              <div className="flex flex-col gap-1 max-h-[146px] overflow-y-auto borda-scroll pr-0.5">
+              <div className="flex flex-col gap-1 max-h-[156px] overflow-y-auto borda-scroll pr-0.5">
                 {wifiNetworks.map((net) => {
                   const isBusy = connectingSsid === net.ssid;
                   const SignalIcon =
@@ -569,7 +570,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                           }
                         />
                         <span
-                          className={`text-[12px] truncate transition-colors ${
+                          className={`text-[13.5px] truncate transition-colors ${
                             net.connected
                               ? "text-white font-medium"
                               : "text-zinc-300 group-hover:text-white"
@@ -587,14 +588,14 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                       </div>
 
                       <span
-                        className={`text-[10.5px] shrink-0 transition-colors ${
+                        className={`text-[12px] shrink-0 transition-colors ${
                           isBusy
                             ? "text-zinc-400"
                             : net.connected
                               ? "text-emerald-400 group-hover:text-red-300"
                               : net.hasProfile
-                                ? "text-zinc-500 group-hover:text-white"
-                                : "text-zinc-600 group-hover:text-zinc-300"
+                                ? "text-zinc-400 group-hover:text-white"
+                                : "text-zinc-500 group-hover:text-zinc-200"
                         }`}
                       >
                         {isBusy
@@ -614,7 +615,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                 })}
               </div>
             ) : (
-              <div className="py-1 text-[11px] text-zinc-500">
+              <div className="py-1 text-[12.5px] text-zinc-500">
                 {scanningWifi
                   ? "Procurando redes Wi-Fi..."
                   : wifiActive
@@ -628,7 +629,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
         <CollapsibleDrawer open={drawer === "bluetooth"} spacingClass="pt-2">
           <div className="rounded-2xl bg-[#0a0a0d] p-3 flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-zinc-500">
+              <span className="text-[12.5px] text-zinc-400">
                 Dispositivos ({bt?.devices.length ?? 0})
               </span>
               <button
@@ -641,7 +642,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
               </button>
             </div>
             {bt && bt.devices.length > 0 ? (
-              <div className="flex flex-col gap-1 max-h-[124px] overflow-y-auto borda-scroll">
+              <div className="flex flex-col gap-1 max-h-[132px] overflow-y-auto borda-scroll">
                 {bt.devices.map((dev) => (
                   <button
                     key={dev.address}
@@ -650,7 +651,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                     className="flex items-center justify-between gap-2 py-1 text-left cursor-pointer group"
                   >
                     <span
-                      className={`text-[12px] truncate transition-colors ${
+                      className={`text-[13.5px] truncate transition-colors ${
                         dev.connected
                           ? "text-white font-medium"
                           : "text-zinc-400 group-hover:text-zinc-200"
@@ -659,8 +660,8 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                       {dev.name}
                     </span>
                     <span
-                      className={`text-[10.5px] shrink-0 ${
-                        dev.connected ? "text-emerald-400" : "text-zinc-600"
+                      className={`text-[12px] shrink-0 ${
+                        dev.connected ? "text-emerald-400" : "text-zinc-500"
                       }`}
                     >
                       {dev.connected ? "Conectado" : "Pareado"}
@@ -669,7 +670,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                 ))}
               </div>
             ) : (
-              <div className="py-1 text-[11px] text-zinc-500">
+              <div className="py-1 text-[12.5px] text-zinc-500">
                 Nenhum dispositivo pareado.
               </div>
             )}
@@ -716,7 +717,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
             onChange={(e) => onMasterVolume(Number(e.target.value) / 100)}
             className="borda-slider flex-1"
           />
-          <span className="text-[11.5px] text-zinc-400 tabular-nums w-8 text-right shrink-0">
+          <span className="text-[13px] text-zinc-300 tabular-nums w-10 text-right shrink-0">
             {audio?.masterMuted ? "—" : `${masterPct}%`}
           </span>
           <button
@@ -741,7 +742,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
             <div className="rounded-2xl bg-[#0a0a0d] p-3 flex flex-col gap-2.5 max-h-[190px] overflow-y-auto borda-scroll">
               {audio.devices.length > 0 && (
                 <div className="flex flex-col gap-1">
-                  <span className="text-[10.5px] text-zinc-500">
+                  <span className="text-[12px] text-zinc-400">
                     Saída de Áudio
                   </span>
                   {audio.devices.map((dev) => (
@@ -749,10 +750,10 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                       key={dev.id}
                       type="button"
                       onClick={() => onSelectDevice(dev.id)}
-                      className={`flex items-center justify-between gap-2 py-1 text-left text-[11.5px] cursor-pointer transition-colors ${
+                      className={`flex items-center justify-between gap-2 py-1 text-left text-[13px] cursor-pointer transition-colors ${
                         dev.isDefault
                           ? "text-white font-medium"
-                          : "text-zinc-500 hover:text-zinc-200"
+                          : "text-zinc-400 hover:text-zinc-200"
                       }`}
                     >
                       <span className="truncate">{dev.name}</span>
@@ -766,7 +767,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
 
               {audio.sessions.length > 0 && (
                 <div className="flex flex-col gap-2 pt-1">
-                  <span className="text-[10.5px] text-zinc-500">
+                  <span className="text-[12px] text-zinc-400">
                     Mixer por Aplicativo
                   </span>
                   {audio.sessions.map((s) => {
@@ -786,7 +787,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                             className="text-zinc-500 shrink-0"
                           />
                         )}
-                        <span className="text-[11px] text-zinc-300 truncate w-[82px] shrink-0">
+                        <span className="text-[12.5px] text-zinc-300 truncate w-[94px] shrink-0">
                           {s.name}
                         </span>
                         <input
@@ -873,13 +874,13 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                   onChange={(e) => onBrightnessChange(Number(e.target.value))}
                   className="borda-slider flex-1"
                 />
-                <span className="text-[11.5px] text-zinc-400 tabular-nums w-8 text-right shrink-0">
+                <span className="text-[13px] text-zinc-300 tabular-nums w-10 text-right shrink-0">
                   {brightness.level}%
                 </span>
                 <span className="w-[15px] shrink-0" />
               </>
             ) : (
-              <span className="text-[11px] text-zinc-600 truncate">
+              <span className="text-[12.5px] text-zinc-500 truncate">
                 Brilho indisponível neste monitor
               </span>
             )}
@@ -889,7 +890,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
 
       {/* ── 5. Single-Line Flat Telemetry Strip (CPU · RAM · Net · Battery) ── */}
       {(config.ccShowTelemetry || config.ccShowBattery) && (
-        <div className="mt-4 flex items-center justify-between gap-2 text-[11px] text-zinc-400 tabular-nums">
+        <div className="mt-4 flex items-center justify-between gap-2 text-[12.5px] text-zinc-300 tabular-nums">
           {config.ccShowTelemetry && telemetry && (
             <>
               <span className="flex items-center gap-1">
@@ -942,7 +943,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
       <CollapsibleDrawer open={drawer === "tray"} spacingClass="pt-3.5">
         <div className="rounded-2xl bg-[#0a0a0d] p-2.5 flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2 px-0.5">
-            <span className="text-[10.5px] text-zinc-500 truncate">
+            <span className="text-[12px] text-zinc-400 truncate">
               {hoveredTrayLabel ?? "Esq. abre · Dir. menu nativo"}
             </span>
             <div className="flex items-center gap-2.5 shrink-0">
@@ -966,7 +967,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
           </div>
 
           {trayItems.length === 0 ? (
-            <div className="py-2 text-center text-[11px] text-zinc-600">
+            <div className="py-2 text-center text-[12.5px] text-zinc-500">
               Nenhum ícone oculto ativo.
             </div>
           ) : (
@@ -984,7 +985,10 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    onTrayClick(item, "right", false);
+                    onTrayClick(item, "right", false, {
+                      x: e.clientX,
+                      y: e.clientY,
+                    });
                   }}
                   aria-label={item.tooltip || item.name}
                   className="group relative w-7 h-7 flex items-center justify-center cursor-pointer transition-transform hover:scale-110 active:scale-95"
@@ -1020,8 +1024,8 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
       </CollapsibleDrawer>
 
       <CollapsibleDrawer open={drawer === "power"} spacingClass="pt-3.5">
-        <div className="rounded-2xl bg-[#0a0a0d] p-2.5 flex flex-col gap-2">
-          <div className="flex items-center justify-between px-1">
+        <div className="rounded-2xl bg-[#0a0a0d] p-3 flex flex-col gap-2.5">
+          <div className="flex items-center justify-between px-0.5">
             <button
               type="button"
               onClick={() => {
@@ -1031,7 +1035,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
               className="flex flex-col items-center gap-1 text-zinc-400 hover:text-white active:scale-90 cursor-pointer transition-all"
             >
               <Lock size={16} weight="bold" />
-              <span className="text-[10px]">Bloquear</span>
+              <span className="text-[11.5px]">Bloquear</span>
             </button>
             <button
               type="button"
@@ -1042,7 +1046,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
               className="flex flex-col items-center gap-1 text-zinc-400 hover:text-white active:scale-90 cursor-pointer transition-all"
             >
               <Moon size={16} weight="bold" />
-              <span className="text-[10px]">Suspender</span>
+              <span className="text-[11.5px]">Suspender</span>
             </button>
             <button
               type="button"
@@ -1054,7 +1058,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
               }`}
             >
               <ArrowCounterClockwise size={16} weight="bold" />
-              <span className="text-[10px]">Reiniciar</span>
+              <span className="text-[11.5px]">Reiniciar</span>
             </button>
             <button
               type="button"
@@ -1066,7 +1070,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
               }`}
             >
               <Power size={16} weight="bold" />
-              <span className="text-[10px]">Desligar</span>
+              <span className="text-[11.5px]">Desligar</span>
             </button>
             <button
               type="button"
@@ -1075,18 +1079,18 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
               className="flex flex-col items-center gap-1 text-zinc-500 hover:text-white active:scale-90 cursor-pointer transition-all"
             >
               <SignOut size={16} weight="bold" />
-              <span className="text-[10px]">Sair</span>
+              <span className="text-[11.5px]">Sair</span>
             </button>
           </div>
 
           {confirmPower && (
             <div className="flex items-center justify-between gap-2 px-2 pt-1">
-              <span className="text-[11px] text-red-300">
+              <span className="text-[12.5px] text-red-300">
                 {confirmPower === "restart"
                   ? "Confirmar reinício?"
                   : "Confirmar desligamento?"}
               </span>
-              <div className="flex items-center gap-3 text-[11px]">
+              <div className="flex items-center gap-3 text-[12.5px]">
                 <button
                   type="button"
                   onClick={() => setConfirmPower(null)}
@@ -1131,7 +1135,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
               drawer === "tray" ? "rotate-180" : ""
             }`}
           />
-          <span className="text-[11.5px] font-medium tabular-nums">
+          <span className="text-[13px] font-medium tabular-nums">
             {trayItems.length}
           </span>
         </button>

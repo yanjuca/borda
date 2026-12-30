@@ -286,7 +286,7 @@ export const DockItem: React.FC<DockItemProps> = React.memo(
                     scale: 0.95,
                     transition: { duration: 0.16, ease: EASE_CLOSE },
                   }}
-                  className={`pointer-events-none absolute z-50 whitespace-nowrap px-2.5 py-1 rounded-lg bg-[rgb(var(--borda-surface-rgb))] border border-[var(--borda-border)] shadow-[0_4px_12px_rgba(0,0,0,0.45)] text-[11px] font-medium text-zinc-100 ${tooltipPosClass}`}
+                  className={`pointer-events-none absolute z-50 whitespace-nowrap px-3 py-1.5 rounded-lg bg-[rgb(var(--borda-surface-rgb))] border border-[var(--borda-border)] shadow-[0_4px_12px_rgba(0,0,0,0.45)] text-[13px] font-medium text-zinc-100 ${tooltipPosClass}`}
                 >
                   {labelText}
                 </motion.div>

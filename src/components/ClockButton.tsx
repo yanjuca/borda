@@ -56,17 +56,17 @@ export const ClockButton: React.FC<ClockButtonProps> = React.memo(
         {isVertical ? (
           <>
             <span
-              className={`font-display text-[14px] leading-none tabular-nums transition-all ${
+              className={`font-display text-[15px] leading-none tabular-nums transition-all ${
                 isActive ? "font-semibold text-white" : "font-medium"
               }`}
             >
               {hoursStr}
             </span>
-            <span className="font-display font-medium text-[13px] leading-none text-zinc-500 tabular-nums">
+            <span className="font-display font-medium text-[14px] leading-none text-zinc-500 tabular-nums">
               {minsStr}
             </span>
             {showDate && (
-              <span className="text-[9px] font-medium text-zinc-500 uppercase mt-0.5 tabular-nums">
+              <span className="text-[10.5px] font-medium text-zinc-500 uppercase mt-0.5 tabular-nums">
                 {dayNum} {monthShort.slice(0, 3)}
               </span>
             )}
@@ -74,7 +74,7 @@ export const ClockButton: React.FC<ClockButtonProps> = React.memo(
         ) : (
           <>
             <span
-              className={`font-display text-[15.5px] leading-none tabular-nums transition-all ${
+              className={`font-display text-[17px] leading-none tabular-nums transition-all ${
                 isActive ? "font-semibold text-white" : "font-medium"
               }`}
             >
@@ -83,13 +83,13 @@ export const ClockButton: React.FC<ClockButtonProps> = React.memo(
                 <span className="text-zinc-500">:{secsStr}</span>
               )}
               {!clock24h && (
-                <span className="ml-1 font-sans text-[10px] font-medium text-zinc-400">
+                <span className="ml-1 font-sans text-[11.5px] font-medium text-zinc-400">
                   {ampm}
                 </span>
               )}
             </span>
             {showDate && (
-              <span className="text-[11px] text-zinc-400 capitalize tracking-tight">
+              <span className="text-[13px] text-zinc-400 capitalize tracking-tight">
                 {weekdayShort}, {dayNum} {monthShort}
               </span>
             )}

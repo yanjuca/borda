@@ -82,7 +82,7 @@ const WindowThumbCard: React.FC<{
             }`}
           />
           <span
-            className={`text-[11px] truncate leading-tight transition-colors ${
+            className={`text-[13px] truncate leading-tight transition-colors ${
               win.isActive
                 ? "text-white font-medium"
                 : "text-zinc-300 group-hover:text-white"
@@ -127,7 +127,7 @@ const WindowThumbCard: React.FC<{
             ) : (
               <AppWindow size={20} weight="bold" />
             )}
-            <span className="text-[10px] text-zinc-500">
+            <span className="text-[12px] text-zinc-500">
               {win.isMinimized
                 ? "Minimizada"
                 : loaded
@@ -161,10 +161,10 @@ export const WindowListPanel: React.FC<WindowListPanelProps> = ({
           ) : (
             <AppWindow size={15} weight="bold" className="text-zinc-400 shrink-0" />
           )}
-          <span className="font-display font-medium text-[14.5px] leading-none text-white truncate">
+          <span className="font-display font-medium text-[16px] leading-none text-white truncate">
             {app.name}
           </span>
-          <span className="text-[11px] text-zinc-500 tabular-nums shrink-0">
+          <span className="text-[13px] text-zinc-500 tabular-nums shrink-0">
             {app.windows.length}
           </span>
         </div>
@@ -173,7 +173,7 @@ export const WindowListPanel: React.FC<WindowListPanelProps> = ({
           type="button"
           onClick={onLaunchNew}
           aria-label="Abrir nova janela"
-          className="flex items-center gap-1 text-[11px] font-medium text-zinc-400 hover:text-white active:scale-95 transition-all cursor-pointer shrink-0"
+          className="flex items-center gap-1 text-[13px] font-medium text-zinc-400 hover:text-white active:scale-95 transition-all cursor-pointer shrink-0"
         >
           <Plus size={12} weight="bold" />
           <span>Nova</span>

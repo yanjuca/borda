@@ -132,12 +132,12 @@ export const CalendarPanel: React.FC<CalendarPanelProps> = ({
   const items = notifications?.items ?? [];
 
   return (
-    <div className="relative borda-abyss-bg rounded-[inherit] w-[344px] max-w-[calc(100vw-32px)] max-h-[430px] px-4 pt-4 pb-3.5 flex flex-col gap-3.5 overflow-y-auto borda-scroll">
+    <div className="relative borda-abyss-bg rounded-[inherit] w-full min-w-[364px] max-w-[calc(100vw-32px)] max-h-[460px] px-4 pt-4 pb-3.5 flex flex-col gap-3.5 overflow-y-auto borda-scroll">
       <AbyssBackdrop weldEdge={edge} />
 
       {/* ── Top: Hero Clock + Date ── */}
       <div className="flex items-center justify-between gap-3">
-        <div className="font-display font-medium text-[28px] leading-[0.95] text-white tabular-nums tracking-[-0.03em] shrink-0">
+        <div className="font-display font-medium text-[31px] leading-[0.95] text-white tabular-nums tracking-[-0.03em] shrink-0">
           {now.toLocaleTimeString("pt-BR", {
             hour: "2-digit",
             minute: "2-digit",
@@ -146,18 +146,18 @@ export const CalendarPanel: React.FC<CalendarPanelProps> = ({
           })}
         </div>
         <div className="flex flex-col items-end text-right min-w-0">
-          <div className="text-[11.5px] font-medium text-zinc-200 leading-tight truncate max-w-full">
+          <div className="text-[13.5px] font-medium text-zinc-200 leading-tight truncate max-w-full">
             {weekdayLabel}
           </div>
           <div className="flex items-center gap-2 mt-0.5">
-            <span className="text-[10.5px] text-zinc-500 truncate">
+            <span className="text-[12.5px] text-zinc-500 truncate">
               {dayMonthLabel}
             </span>
             {!isViewingCurrentMonth && (
               <button
                 type="button"
                 onClick={goToday}
-                className="text-[10.5px] font-medium text-zinc-300 hover:text-white cursor-pointer transition-colors shrink-0"
+                className="text-[12.5px] font-medium text-zinc-300 hover:text-white cursor-pointer transition-colors shrink-0"
               >
                 Hoje
               </button>
@@ -169,7 +169,7 @@ export const CalendarPanel: React.FC<CalendarPanelProps> = ({
       {/* ── Middle: Flat Monthly Calendar ── */}
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center justify-between">
-          <span className="font-display font-medium text-[14.5px] leading-none text-zinc-200">
+          <span className="font-display font-medium text-[16px] leading-none text-zinc-200">
             {MONTHS[viewMonth]} {viewYear}
           </span>
           <div className="flex items-center gap-3">
@@ -196,7 +196,7 @@ export const CalendarPanel: React.FC<CalendarPanelProps> = ({
           {WEEKDAYS.map((wd, idx) => (
             <span
               key={idx}
-              className="text-[10px] font-medium text-zinc-600 pb-0.5"
+              className="text-[11.5px] font-medium text-zinc-500 pb-0.5"
             >
               {wd}
             </span>
@@ -204,7 +204,7 @@ export const CalendarPanel: React.FC<CalendarPanelProps> = ({
           {days.map((cell, idx) => (
             <div
               key={idx}
-              className={`h-6 w-6 mx-auto flex items-center justify-center rounded-full text-[11px] tabular-nums transition-colors ${
+              className={`h-7 w-7 mx-auto flex items-center justify-center rounded-full text-[13px] tabular-nums transition-colors ${
                 cell.isToday
                   ? "bg-[#f4f4f5] text-black font-semibold"
                   : cell.inMonth
@@ -222,11 +222,11 @@ export const CalendarPanel: React.FC<CalendarPanelProps> = ({
       <div className="flex flex-col gap-2 min-w-0">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="font-display font-medium text-[15px] leading-none text-zinc-100 truncate">
+            <span className="font-display font-medium text-[16.5px] leading-none text-zinc-100 truncate">
               Notificações
             </span>
             {items.length > 0 && (
-              <span className="text-[11px] text-zinc-500 tabular-nums shrink-0">
+              <span className="text-[13px] text-zinc-500 tabular-nums shrink-0">
                 {items.length}
               </span>
             )}
@@ -271,13 +271,13 @@ export const CalendarPanel: React.FC<CalendarPanelProps> = ({
         </div>
 
         {items.length === 0 ? (
-          <div className="py-1.5 text-[11.5px] text-zinc-600">
+          <div className="py-1.5 text-[13px] text-zinc-500">
             {dndLocal
               ? "Modo Não Perturbe ativo."
               : "Nenhuma notificação pendente."}
           </div>
         ) : (
-          <div className="flex flex-col gap-1.5 max-h-[112px] overflow-y-auto borda-scroll pr-0.5">
+          <div className="flex flex-col gap-1.5 max-h-[126px] overflow-y-auto borda-scroll pr-0.5">
             {items.map((item) => (
               <div
                 key={item.id}
@@ -289,24 +289,24 @@ export const CalendarPanel: React.FC<CalendarPanelProps> = ({
                     <img
                       src={item.iconDataUrl}
                       alt={item.appName}
-                      className="w-3.5 h-3.5 aspect-square object-contain mt-0.5 shrink-0"
+                      className="w-3.5 h-3.5 aspect-square object-contain mt-1 shrink-0"
                     />
                   ) : (
                     <AppWindow
                       size={14}
                       weight="bold"
-                      className="text-zinc-500 mt-0.5 shrink-0"
+                      className="text-zinc-500 mt-1 shrink-0"
                     />
                   )}
                   <div className="min-w-0">
-                    <div className="text-[10px] text-zinc-500 truncate">
+                    <div className="text-[11.5px] text-zinc-500 truncate">
                       {item.appName}
                     </div>
-                    <div className="text-[11.5px] font-medium text-zinc-100 truncate">
+                    <div className="text-[13.5px] font-medium text-zinc-100 truncate">
                       {item.title}
                     </div>
                     {item.body && (
-                      <div className="text-[10.5px] text-zinc-400 line-clamp-2 mt-0.5 leading-snug">
+                      <div className="text-[12.5px] text-zinc-400 line-clamp-2 mt-0.5 leading-snug">
                         {item.body}
                       </div>
                     )}

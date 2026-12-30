@@ -14,13 +14,20 @@ import {
 import { WindowListPanel } from "./components/panels/WindowListPanel";
 import { CalendarPanel } from "./components/panels/CalendarPanel";
 import { ControlCenterPanel } from "./components/panels/ControlCenterPanel";
+import { ClipboardPanel } from "./components/panels/ClipboardPanel";
+import {
+  CommandPalettePanel,
+  type LauncherCommandId,
+} from "./components/panels/CommandPalettePanel";
 import {
   DEFAULT_CONFIG,
   type ActivePanel,
   type AudioState,
   type BordaConfig,
+  type ClipboardItem,
   type DockAppGroup,
   type Edge,
+  type LauncherApp,
   type MediaState,
   type NetworkState,
   type NotificationsState,
@@ -84,6 +91,8 @@ export default function App() {
   const [network, setNetwork] = useState<NetworkState | null>(null);
   const [system, setSystem] = useState<SystemOverview | null>(null);
   const [trayItems, setTrayItems] = useState<TrayItem[]>([]);
+  const [launcherApps, setLauncherApps] = useState<LauncherApp[]>([]);
+  const [clipboardItems, setClipboardItems] = useState<ClipboardItem[]>([]);
   const [calendarNow, setCalendarNow] = useState(() => new Date());
 
   const [mouseLocalAxis, setMouseLocalAxis] = useState<number | null>(null);
@@ -94,8 +103,12 @@ export default function App() {
   const [ccTriggerHovered, setCcTriggerHovered] = useState(false);
   const [updateAvailableTag, setUpdateAvailableTag] = useState<string | null>(null);
   const [barExtent, setBarExtent] = useState<number>(0);
-  const [panelExtent, setPanelExtent] = useState<number>(344);
   const [panelExiting, setPanelExiting] = useState<boolean>(false);
+  const panelExitingRef = useRef<boolean>(false);
+  panelExitingRef.current = panelExiting;
+  const lastWeldedPanelTypeRef = useRef<
+    "calendar" | "control-center" | "launcher" | "clipboard"
+  >("control-center");
 
   // Inertial mouse axis smoothing for silky wave magnification
   const targetMouseAxisRef = useRef<number | null>(null);
@@ -109,6 +122,7 @@ export default function App() {
   // Refs for race-free rect reporting, focus history, hover bridge, and slider throttling
   const barRef = useRef<HTMLDivElement | null>(null);
   const panelPopoverRef = useRef<HTMLDivElement | null>(null);
+  const floatingLauncherRef = useRef<HTMLDivElement | null>(null);
   const hoverPopoverRef = useRef<HTMLDivElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const appsRowRef = useRef<HTMLDivElement | null>(null);
@@ -117,6 +131,12 @@ export default function App() {
   const contextMenuStateRef = useRef<ContextMenuState>(null);
   const hoverWindowRef = useRef<HoverWindowState | null>(null);
   const visibleRef = useRef<boolean>(true);
+  const configRef = useRef<BordaConfig>(config);
+  const snapshotRef = useRef<WindowSnapshot>(snapshot);
+  const launcherModeActiveRef = useRef<boolean>(false);
+  const floatingCanvasHeldRef = useRef<boolean>(false);
+  const restorePrevFocusRef = useRef<boolean>(false);
+  const pendingWeldedPanelRef = useRef<ActivePanel>(null);
   const dockAppsRef = useRef<DockAppGroup[]>([]);
   const handleDockAppClickRef = useRef<
     (app: DockAppGroup, e?: React.MouseEvent) => void
@@ -133,6 +153,8 @@ export default function App() {
   contextMenuStateRef.current = contextMenu;
   hoverWindowRef.current = hoverWindow;
   visibleRef.current = visible;
+  configRef.current = config;
+  snapshotRef.current = snapshot;
 
   const isVertical = config.edge === "left" || config.edge === "right";
   const isDocked = config.mode === "docked";
@@ -194,7 +216,12 @@ export default function App() {
             if (!mounted) return;
             setVisible(vis.visible);
             if (!vis.visible) {
-              setActivePanel(null);
+              setActivePanel((cur) =>
+                (cur?.type === "launcher" || cur?.type === "clipboard") &&
+                cur.floating
+                  ? cur
+                  : null,
+              );
               setContextMenu(null);
               setHoverWindow(null);
             }
@@ -209,6 +236,13 @@ export default function App() {
         register(
           api.onDismiss(() => {
             if (!mounted) return;
+            pendingWeldedPanelRef.current = null;
+            if (
+              activePanelRef.current?.type === "launcher" ||
+              activePanelRef.current?.type === "clipboard"
+            ) {
+              restorePrevFocusRef.current = true;
+            }
             setActivePanel(null);
             setContextMenu(null);
             setHoverWindow(null);
@@ -218,6 +252,12 @@ export default function App() {
           api.onTray((items) => {
             if (!mounted) return;
             setTrayItems(items);
+          }),
+        ),
+        register(
+          api.onClipboard((items) => {
+            if (!mounted) return;
+            setClipboardItems(items);
           }),
         ),
         register(
@@ -257,18 +297,98 @@ export default function App() {
               setVisible(true);
               setHoverWindow(null);
               setContextMenu(null);
-              setActivePanel((cur) =>
-                cur?.type === "control-center"
-                  ? null
-                  : { type: "control-center" },
-              );
+              const cur = activePanelRef.current;
+              const isCurFloating =
+                (cur?.type === "launcher" || cur?.type === "clipboard") &&
+                cur.floating;
+              if (cur?.type === "control-center") {
+                pendingWeldedPanelRef.current = null;
+                setActivePanel(null);
+              } else if (cur && !isCurFloating) {
+                // Clean two-phase handoff when switching between different welded panel geometries
+                pendingWeldedPanelRef.current = { type: "control-center" };
+                setActivePanel(null);
+              } else {
+                setActivePanel({ type: "control-center" });
+              }
             } else if (payload.action === "toggle-notifications") {
               setVisible(true);
               setHoverWindow(null);
               setContextMenu(null);
-              setActivePanel((cur) =>
-                cur?.type === "calendar" ? null : { type: "calendar" },
-              );
+              const cur = activePanelRef.current;
+              const isCurFloating =
+                (cur?.type === "launcher" || cur?.type === "clipboard") &&
+                cur.floating;
+              if (cur?.type === "calendar") {
+                pendingWeldedPanelRef.current = null;
+                setActivePanel(null);
+              } else if (cur && !isCurFloating) {
+                pendingWeldedPanelRef.current = { type: "calendar" };
+                setActivePanel(null);
+              } else {
+                setActivePanel({ type: "calendar" });
+              }
+            } else if (
+              payload.action === "toggle-launcher" ||
+              payload.action === "toggle-clipboard"
+            ) {
+              const targetType =
+                payload.action === "toggle-clipboard"
+                  ? "clipboard"
+                  : "launcher";
+              setHoverWindow(null);
+              setContextMenu(null);
+              const cur = activePanelRef.current;
+              if (cur?.type === targetType) {
+                pendingWeldedPanelRef.current = null;
+                restorePrevFocusRef.current = true;
+                setActivePanel(null);
+              } else {
+                const shouldFloat =
+                  configRef.current.launcherMode === "floating" ||
+                  !visibleRef.current ||
+                  snapshotRef.current.isFullscreen;
+                const isCurFloating =
+                  (cur?.type === "launcher" || cur?.type === "clipboard") &&
+                  cur.floating;
+
+                if (shouldFloat) {
+                  pendingWeldedPanelRef.current = null;
+                  if (isCurFloating) {
+                    setActivePanel({ type: targetType, floating: true });
+                  } else {
+                    // Expand canvas to full monitor BEFORE mounting floating overlay -> ZERO jump/flicker!
+                    floatingCanvasHeldRef.current = true;
+                    launcherModeActiveRef.current = true;
+                    api
+                      .setLauncherWindowMode(true, true, false)
+                      .then(() => {
+                        requestAnimationFrame(() => {
+                          if (mounted) {
+                            setActivePanel({
+                              type: targetType,
+                              floating: true,
+                            });
+                          }
+                        });
+                      })
+                      .catch(() => {
+                        if (mounted) {
+                          setActivePanel({ type: targetType, floating: true });
+                        }
+                      });
+                  }
+                } else if (cur !== null && !isCurFloating) {
+                  // Switching directly between welded panels: let outgoing panel retract cleanly first!
+                  pendingWeldedPanelRef.current = {
+                    type: targetType,
+                    floating: false,
+                  };
+                  setActivePanel(null);
+                } else {
+                  setActivePanel({ type: targetType, floating: false });
+                }
+              }
             } else if (
               payload.action === "activate-index" &&
               typeof payload.index === "number"
@@ -314,6 +434,14 @@ export default function App() {
       api
         .getSystrayItems()
         .then((tray) => mounted && setTrayItems(tray))
+        .catch(() => {});
+      api
+        .getLauncherItems(false)
+        .then((items) => mounted && setLauncherApps(items))
+        .catch(() => {});
+      api
+        .getClipboardHistory()
+        .then((items) => mounted && setClipboardItems(items))
         .catch(() => {});
     })();
 
@@ -363,6 +491,42 @@ export default function App() {
       return next;
     });
   }, [config.pinnedApps, snapshot.windows]);
+
+  // Temporarily enable keyboard focus (+ full-monitor canvas when floating) while Launcher or Clipboard is open.
+  // When closing a floating overlay, keep the full-monitor canvas alive until AnimatePresence onExitComplete
+  // finishes so the overlay NEVER teleports or flickers during exit!
+  useEffect(() => {
+    const isFocusable =
+      activePanel?.type === "launcher" || activePanel?.type === "clipboard";
+    if (isFocusable) {
+      launcherModeActiveRef.current = true;
+      if (activePanel.floating) {
+        floatingCanvasHeldRef.current = true;
+      }
+      api
+        .setLauncherWindowMode(true, activePanel.floating, false)
+        .catch(() => {});
+      if (activePanel.type === "launcher") {
+        api
+          .getLauncherItems(false)
+          .then(setLauncherApps)
+          .catch(() => {});
+      } else {
+        api
+          .getClipboardHistory()
+          .then(setClipboardItems)
+          .catch(() => {});
+      }
+    } else if (launcherModeActiveRef.current) {
+      launcherModeActiveRef.current = false;
+      const restorePrev = restorePrevFocusRef.current;
+      restorePrevFocusRef.current = false;
+      const keepFloatingCanvasForExit = floatingCanvasHeldRef.current;
+      api
+        .setLauncherWindowMode(false, keepFloatingCanvasForExit, restorePrev)
+        .catch(() => {});
+    }
+  }, [activePanel]);
 
   // Calendar live clock tick only while calendar panel is open
   useEffect(() => {
@@ -459,7 +623,16 @@ export default function App() {
 
   // ── Pixel-accurate interactive rect sync (throttled to <=16Hz so hover never floods IPC!) ──
   const flushSyncRects = useCallback(() => {
-    if (!visibleRef.current) return;
+    const isFloatingOverlayOpen =
+      (activePanelRef.current?.type === "launcher" ||
+        activePanelRef.current?.type === "clipboard") &&
+      activePanelRef.current.floating;
+    if (!visibleRef.current && !isFloatingOverlayOpen) {
+      if (activePanelRef.current === null) {
+        api.reportInteractiveRects([], false).catch(() => {});
+      }
+      return;
+    }
     lastSyncRectsRef.current = performance.now();
     const rects: RectF[] = [];
     const pushEl = (el: HTMLElement | null) => {
@@ -470,8 +643,12 @@ export default function App() {
       }
     };
 
-    pushEl(barRef.current);
-    if (activePanelRef.current !== null) {
+    if (visibleRef.current) {
+      pushEl(barRef.current);
+    }
+    if (isFloatingOverlayOpen) {
+      pushEl(floatingLauncherRef.current);
+    } else if (activePanelRef.current !== null) {
       pushEl(panelPopoverRef.current);
     }
     if (hoverWindowRef.current !== null) {
@@ -508,25 +685,24 @@ export default function App() {
   }, [flushSyncRects]);
 
   useEffect(() => {
-    if (!visible) return;
+    const isFloatingOverlayNow =
+      (activePanel?.type === "launcher" || activePanel?.type === "clipboard") &&
+      activePanel.floating;
+    if (!visible && !isFloatingOverlayNow) return;
     const measureExtents = () => {
-      // Skip state-updating barExtent during hover magnification to prevent 60fps App re-renders!
-      if (barRef.current && targetMouseAxisRef.current === null) {
+      // Only measure natural resting bar width when NOT widened by a fused panel or hover magnification,
+      // otherwise closing a 520px welded launcher poisons barExtent with 520px!
+      if (
+        barRef.current &&
+        targetMouseAxisRef.current === null &&
+        activePanelRef.current === null &&
+        !panelExitingRef.current
+      ) {
         const nextBar = isVertical
           ? barRef.current.offsetHeight
           : barRef.current.offsetWidth;
         if (nextBar > 0) {
           setBarExtent((prev) => (Math.abs(prev - nextBar) > 4 ? nextBar : prev));
-        }
-      }
-      if (panelPopoverRef.current) {
-        const nextPanel = isVertical
-          ? panelPopoverRef.current.offsetHeight
-          : panelPopoverRef.current.offsetWidth;
-        if (nextPanel > 0) {
-          setPanelExtent((prev) =>
-            Math.abs(prev - nextPanel) > 4 ? nextPanel : prev,
-          );
         }
       }
     };
@@ -539,6 +715,9 @@ export default function App() {
     if (activePanel && panelPopoverRef.current) {
       ro.observe(panelPopoverRef.current);
     }
+    if (isFloatingOverlayNow && floatingLauncherRef.current) {
+      ro.observe(floatingLauncherRef.current);
+    }
     if (hoverWindow && hoverPopoverRef.current) {
       ro.observe(hoverPopoverRef.current);
     }
@@ -549,6 +728,7 @@ export default function App() {
     measureExtents();
     flushSyncRects();
     // Discrete sync checkpoints instead of a 60fps 820ms RAF loop
+    const t0 = window.setTimeout(flushSyncRects, 45);
     const t1 = window.setTimeout(flushSyncRects, 140);
     const t2 = window.setTimeout(flushSyncRects, 380);
     const t3 = window.setTimeout(() => {
@@ -558,6 +738,7 @@ export default function App() {
 
     return () => {
       ro.disconnect();
+      window.clearTimeout(t0);
       window.clearTimeout(t1);
       window.clearTimeout(t2);
       window.clearTimeout(t3);
@@ -742,10 +923,25 @@ export default function App() {
       clearHoverTimers();
       setHoverWindow(null);
       setContextMenu(null);
-      setActivePanel((cur) => {
-        if (!next || !cur) return next;
-        return cur.type === next.type ? null : next;
-      });
+      const cur = activePanelRef.current;
+      if (!next || !cur) {
+        pendingWeldedPanelRef.current = null;
+        setActivePanel(next);
+        return;
+      }
+      if (cur.type === next.type) {
+        pendingWeldedPanelRef.current = null;
+        setActivePanel(null);
+        return;
+      }
+      const isCurFloating =
+        (cur.type === "launcher" || cur.type === "clipboard") && cur.floating;
+      if (!isCurFloating) {
+        pendingWeldedPanelRef.current = next;
+        setActivePanel(null);
+      } else {
+        setActivePanel(next);
+      }
     },
     [clearHoverTimers],
   );
@@ -766,6 +962,7 @@ export default function App() {
       setHoverWindow(null);
       setContextMenu(null);
       setActivePanel(null);
+      api.recordAppUsage(app.id).catch(() => {});
 
       if (e?.ctrlKey && e?.shiftKey) {
         api.launchAppElevated(app.exePath, app.args).catch(() => {});
@@ -1259,176 +1456,319 @@ export default function App() {
 
   const hiddenOffset = getHiddenOffset(config.edge);
 
-  // ── Welded Notch Pixel geometry (344px CC / 548px 2-col Calendar + concave inverted corners) ─
-  // A 16px concave ear + 18px outer radius needs >= 36px clearance per side (72px total).
-  // - When the bar is wide enough (Docked or wide Pill > panel + 72px): panel rises as a notch
-  //   with crisp 16px concave InvertedCorner ears welded onto the bar.
-  // - When the panel is wider than or close to the pill (e.g. 2-col Calendar over a shorter pill):
-  //   instead of an awkward mushroom overhang, the pill bar smoothly widens to match the panel's
-  //   exact width, fusing panel + taskbar into one seamless continuous rounded monolith!
+  const isFloatingOverlay =
+    (activePanel?.type === "launcher" || activePanel?.type === "clipboard") &&
+    activePanel.floating;
+  const weldedPanel =
+    activePanel && !isFloatingOverlay ? activePanel : null;
+
+  if (weldedPanel) {
+    lastWeldedPanelTypeRef.current = weldedPanel.type;
+  }
+  const activeOrExitingWeldedType = weldedPanel
+    ? weldedPanel.type
+    : lastWeldedPanelTypeRef.current;
+
+  // ── Welded Notch Pixel geometry (364px CC/Calendar, 520px Command Palette & Clipboard + concave ears) ─
   const expectedPanelExtent =
-    activePanel?.type === "calendar"
+    activeOrExitingWeldedType === "launcher" ||
+    activeOrExitingWeldedType === "clipboard"
       ? isVertical
-        ? 410
-        : 344
-      : isVertical
-        ? 320
-        : 344;
-  const effectivePanelExtent =
-    activePanel !== null
-      ? expectedPanelExtent
-      : panelExtent > 0
-        ? panelExtent
-        : expectedPanelExtent;
-  const panelWeldedVisual = activePanel !== null || panelExiting;
+        ? 380
+        : 520
+      : activeOrExitingWeldedType === "calendar"
+        ? isVertical
+          ? 420
+          : 364
+        : isVertical
+          ? 340
+          : 364;
+  const effectivePanelExtent = expectedPanelExtent;
+  const panelWeldedVisual = weldedPanel !== null || panelExiting;
   const barWiderThanPanel =
-    isDocked || barExtent > effectivePanelExtent + 72;
+    isDocked || barExtent > effectivePanelExtent + 64;
+  // Fuse into ONE single seamless monolith whenever the pill is narrower than the panel + concave ears:
+  // - `fusePanelAndBar` stays true through exit so the single outer border never splits mid-retract
+  // - `fuseTargetExpanded` drops immediately on close so width & height shrink TOGETHER in 1 fluid curve!
   const fusePanelAndBar =
     !isDocked && panelWeldedVisual && !barWiderThanPanel;
+  const fuseTargetExpanded =
+    !isDocked && weldedPanel !== null && !barWiderThanPanel;
   const fusedExtent = fusePanelAndBar
     ? Math.max(barExtent, effectivePanelExtent)
     : undefined;
+  const fusedRetractExtent = barExtent > 0 ? barExtent : "auto";
 
   const isStartPanel =
-    (activePanel?.type === "calendar" && !config.swapBarEnds) ||
-    (activePanel?.type === "control-center" && config.swapBarEnds);
+    (activeOrExitingWeldedType === "calendar" && !config.swapBarEnds) ||
+    (activeOrExitingWeldedType === "control-center" && config.swapBarEnds);
+  const isCenteredDockedPanel =
+    activeOrExitingWeldedType === "launcher" ||
+    activeOrExitingWeldedType === "clipboard";
 
-  const outerR = Math.max(18, (config.cornerRadius || 16) + 2);
   const barR = isDocked ? 0 : config.cornerRadius || 16;
+  const outerR = fusePanelAndBar ? barR : Math.max(18, barR + 2);
 
-  // Panel welded border-radius & overlap into bar (always welds flush — 0 seam!)
+  // Panel style:
+  // - When fused inside the single outer monolith (`fusePanelAndBar`): NO duplicate outer border!
+  // - When rising above a wider bar (`barWiderThanPanel`): crisp 3-sided border + concave InvertedCorners!
   const panelWeldedStyle: React.CSSProperties = (() => {
+    const surfaceBg =
+      activeOrExitingWeldedType === "launcher" ||
+      activeOrExitingWeldedType === "clipboard"
+        ? "#000000"
+        : "rgba(var(--borda-surface-rgb), var(--borda-surface-opacity))";
+
+    if (fusePanelAndBar) {
+      return isVertical
+        ? { background: surfaceBg, height: "100%" }
+        : { background: surfaceBg, width: "100%" };
+    }
+
     const baseBg: React.CSSProperties = {
-      background:
-        "rgba(var(--borda-surface-rgb), var(--borda-surface-opacity))",
+      background: surfaceBg,
       borderColor: "var(--borda-border)",
       borderStyle: "solid",
     };
 
+    const extentStyle: React.CSSProperties = isVertical
+      ? { height: `${effectivePanelExtent}px` }
+      : { width: `${effectivePanelExtent}px` };
+
     if (config.edge === "bottom") {
       return {
         ...baseBg,
+        ...extentStyle,
         borderTopWidth: "1px",
         borderLeftWidth: "1px",
         borderRightWidth: "1px",
         borderBottomWidth: "0px",
         borderRadius: `${outerR}px ${outerR}px 0 0`,
         marginBottom: "-1px",
-        minWidth: fusedExtent ? `${fusedExtent}px` : undefined,
       };
     }
     if (config.edge === "top") {
       return {
         ...baseBg,
+        ...extentStyle,
         borderBottomWidth: "1px",
         borderLeftWidth: "1px",
         borderRightWidth: "1px",
         borderTopWidth: "0px",
         borderRadius: `0 0 ${outerR}px ${outerR}px`,
         marginTop: "-1px",
-        minWidth: fusedExtent ? `${fusedExtent}px` : undefined,
       };
     }
     if (config.edge === "left") {
       return {
         ...baseBg,
+        ...extentStyle,
         borderTopWidth: "1px",
         borderRightWidth: "1px",
         borderBottomWidth: "1px",
         borderLeftWidth: "0px",
         borderRadius: `0 ${outerR}px ${outerR}px 0`,
         marginLeft: "-1px",
-        minHeight: fusedExtent ? `${fusedExtent}px` : undefined,
       };
     }
     return {
       ...baseBg,
+      ...extentStyle,
       borderTopWidth: "1px",
       borderLeftWidth: "1px",
       borderBottomWidth: "1px",
       borderRightWidth: "0px",
       borderRadius: `${outerR}px 0 0 ${outerR}px`,
       marginRight: "-1px",
-      minHeight: fusedExtent ? `${fusedExtent}px` : undefined,
     };
   })();
 
-  // Track welded state through exit animation so bar corners never snap early
+  // Track welded state through exit animation so monolith border stays unified until panel reaches 0px
   useEffect(() => {
-    if (activePanel !== null) {
+    if (weldedPanel !== null) {
       setPanelExiting(true);
     }
-  }, [activePanel]);
+  }, [weldedPanel]);
 
-  // Bar welded border-radius & smooth widening when fused with a wider panel
-  const barWeldedStyle: React.CSSProperties = (() => {
-    const smoothTransition = activePanel
-      ? "min-width 380ms cubic-bezier(0.02, 0.72, 0.15, 0.99), min-height 380ms cubic-bezier(0.02, 0.72, 0.15, 0.99)"
-      : "min-width 340ms cubic-bezier(0.43, 0.1, 0.43, 0.98), min-height 340ms cubic-bezier(0.43, 0.1, 0.43, 0.98)";
-
-    if (isDocked || !panelWeldedVisual) {
-      return {
-        borderRadius: isDocked ? 0 : `${barR}px`,
-        minWidth: isDocked || isVertical ? undefined : "0px",
-        minHeight: isDocked || !isVertical ? undefined : "0px",
-        transition: smoothTransition,
-      };
-    }
-    if (barWiderThanPanel) {
-      return {
+  // Unified outer assembly style: when fused, the outer motion.div ITSELF is the single rounded surface!
+  const assemblyContainerStyle: React.CSSProperties = fusePanelAndBar
+    ? {
+        ...pillMarginStyle,
         borderRadius: `${barR}px`,
-        transition: smoothTransition,
-      };
-    }
+      }
+    : pillMarginStyle;
 
-    const smoothMinSize: React.CSSProperties = fusedExtent
-      ? isVertical
-        ? { minHeight: `${fusedExtent}px`, transition: smoothTransition }
-        : { minWidth: `${fusedExtent}px`, transition: smoothTransition }
-      : { transition: smoothTransition };
-
-    if (config.edge === "bottom") {
-      return {
-        ...smoothMinSize,
-        borderRadius: `0 0 ${barR}px ${barR}px`,
-        borderTopWidth: "0px",
-      };
-    }
-    if (config.edge === "top") {
-      return {
-        ...smoothMinSize,
-        borderRadius: `${barR}px ${barR}px 0 0`,
-        borderBottomWidth: "0px",
-      };
-    }
-    if (config.edge === "left") {
-      return {
-        ...smoothMinSize,
-        borderRadius: `${barR}px 0 0 ${barR}px`,
-        borderRightWidth: "0px",
-      };
+  // Bar style: transparent borderless bottom strip when fused inside the unified monolith;
+  // full .borda-surface pill when resting or when wider than panel with concave ears.
+  const barWeldedStyle: React.CSSProperties = (() => {
+    if (fusePanelAndBar) {
+      return {};
     }
     return {
-      ...smoothMinSize,
-      borderRadius: `0 ${barR}px ${barR}px 0`,
-      borderLeftWidth: "0px",
+      borderRadius: isDocked ? 0 : `${barR}px`,
     };
   })();
 
   const dockedPanelAlignClass = !isDocked
     ? ""
-    : isVertical
-      ? isStartPanel
-        ? "self-start mt-5"
-        : "self-end mb-5"
-      : isStartPanel
-        ? "self-start ml-5"
-        : "self-end mr-5";
+    : isCenteredDockedPanel
+      ? "self-center"
+      : isVertical
+        ? isStartPanel
+          ? "self-start mt-5"
+          : "self-end mb-5"
+        : isStartPanel
+          ? "self-start ml-5"
+          : "self-end mr-5";
+
+  const handleExecuteLauncherApp = useCallback(
+    (
+      app: {
+        id: string;
+        exePath: string;
+        args?: string | null;
+        openHwnd: number | null;
+      },
+      modifiers: { shift: boolean; ctrl: boolean },
+    ) => {
+      restorePrevFocusRef.current = false;
+      setActivePanel(null);
+      api.recordAppUsage(app.id).catch(() => {});
+
+      if (modifiers.ctrl && modifiers.shift) {
+        api.launchAppElevated(app.exePath, app.args).catch(() => {});
+        return;
+      }
+      if (modifiers.shift || !app.openHwnd) {
+        api.launchApp(app.exePath, app.args).catch(() => {});
+        return;
+      }
+      api.focusWindow(app.openHwnd).catch(() => {});
+    },
+    [],
+  );
+
+  const handleExecuteLauncherCommand = useCallback(
+    (commandId: LauncherCommandId) => {
+      restorePrevFocusRef.current = false;
+      switch (commandId) {
+        case "open-settings":
+          setActivePanel(null);
+          api.openSettingsWindow().catch(() => {});
+          break;
+        case "open-control-center":
+          setVisible(true);
+          setActivePanel({ type: "control-center" });
+          break;
+        case "open-calendar":
+          setVisible(true);
+          setActivePanel({ type: "calendar" });
+          break;
+        case "open-clipboard": {
+          const shouldFloat =
+            configRef.current.launcherMode === "floating" ||
+            !visibleRef.current ||
+            snapshotRef.current.isFullscreen;
+          if (shouldFloat) {
+            setActivePanel({ type: "clipboard", floating: true });
+          } else {
+            pendingWeldedPanelRef.current = {
+              type: "clipboard",
+              floating: false,
+            };
+            setActivePanel(null);
+          }
+          break;
+        }
+        case "open-task-manager":
+          setActivePanel(null);
+          api.openTaskManager().catch(() => {});
+          break;
+        case "open-windows-settings":
+          setActivePanel(null);
+          api.openMsSettings("ms-settings:").catch(() => {});
+          break;
+        case "toggle-bar-mode":
+          setActivePanel(null);
+          handleUpdateConfig({ mode: isDocked ? "pill" : "docked" });
+          break;
+        case "power-lock":
+          setActivePanel(null);
+          api.powerAction("lock").catch(() => {});
+          break;
+        case "power-sleep":
+          setActivePanel(null);
+          api.powerAction("sleep").catch(() => {});
+          break;
+        case "power-restart":
+          setActivePanel(null);
+          api.powerAction("restart").catch(() => {});
+          break;
+        case "power-shutdown":
+          setActivePanel(null);
+          api.powerAction("shutdown").catch(() => {});
+          break;
+        case "quit-borda":
+          setActivePanel(null);
+          api.quitBorda().catch(() => {});
+          break;
+      }
+    },
+    [handleUpdateConfig, isDocked],
+  );
+
+  const handleDismissLauncher = useCallback(() => {
+    restorePrevFocusRef.current = true;
+    setActivePanel(null);
+  }, []);
+
+  const handlePasteClipboardItem = useCallback(
+    (id: string, autoPaste: boolean) => {
+      // Restore focus to previous window immediately so Rust's 95ms Ctrl+V lands right in it!
+      restorePrevFocusRef.current = true;
+      setActivePanel(null);
+      api.pasteClipboardItem(id, autoPaste).catch(() => {});
+    },
+    [],
+  );
 
   // ── Render active panel content ────────────────────────────────────────────
   const renderActivePanelBody = () => {
-    if (!activePanel) return null;
-    if (activePanel.type === "calendar") {
+    if (!weldedPanel) return null;
+    if (weldedPanel.type === "clipboard") {
+      return (
+        <ClipboardPanel
+          floating={false}
+          items={clipboardItems}
+          onPasteItem={handlePasteClipboardItem}
+          onTogglePin={(id) =>
+            api.togglePinClipboardItem(id).then(setClipboardItems).catch(() => {})
+          }
+          onDeleteItem={(id) =>
+            api.deleteClipboardItem(id).then(setClipboardItems).catch(() => {})
+          }
+          onClearAll={() =>
+            api.clearClipboardHistory().then(setClipboardItems).catch(() => {})
+          }
+          onDismiss={handleDismissLauncher}
+        />
+      );
+    }
+    if (weldedPanel.type === "launcher") {
+      return (
+        <CommandPalettePanel
+          edge={config.edge}
+          floating={false}
+          dockApps={dockApps}
+          launcherApps={launcherApps}
+          lastFocusedHwndByApp={lastFocusedHwndByApp.current}
+          onExecuteApp={handleExecuteLauncherApp}
+          onExecuteCommand={handleExecuteLauncherCommand}
+          onDismiss={handleDismissLauncher}
+        />
+      );
+    }
+    if (weldedPanel.type === "calendar") {
       return (
         <CalendarPanel
           now={calendarNow}
@@ -1557,7 +1897,7 @@ export default function App() {
         onBrightnessDraggingChange={(dragging) => {
           isDraggingBrightnessRef.current = dragging;
         }}
-        onTrayClick={(item, button, doubleClick = false) => {
+        onTrayClick={(item, button, doubleClick = false, coords) => {
           api
             .clickSystrayItem(
               item.id,
@@ -1566,10 +1906,32 @@ export default function App() {
               item.pid,
               item.exePath,
             )
-            .catch(() => {});
-          if (button === "left") {
-            setActivePanel(null);
-          }
+            .then((handledNatively) => {
+              if (button === "left") {
+                setActivePanel(null);
+              } else if (button === "right") {
+                if (handledNatively) {
+                  setActivePanel(null);
+                } else if (coords) {
+                  setContextMenu({
+                    kind: "tray",
+                    x: coords.x,
+                    y: coords.y,
+                    item,
+                  });
+                }
+              }
+            })
+            .catch(() => {
+              if (button === "right" && coords) {
+                setContextMenu({
+                  kind: "tray",
+                  x: coords.x,
+                  y: coords.y,
+                  item,
+                });
+              }
+            });
         }}
         onCloseTray={(item) => {
           api
@@ -1625,12 +1987,106 @@ export default function App() {
       className={`relative w-full h-full flex ${canvasAlignClass}`}
       onClick={(e) => {
         if (e.target === e.currentTarget) {
+          if (
+            activePanelRef.current?.type === "launcher" ||
+            activePanelRef.current?.type === "clipboard"
+          ) {
+            restorePrevFocusRef.current = true;
+          }
           setActivePanel(null);
           setContextMenu(null);
           setHoverWindow(null);
         }
       }}
     >
+      {/* ── Centered Floating Overlay (Command Palette OR Clipboard History when floating / Intellihide / Fullscreen) ── */}
+      <AnimatePresence
+        onExitComplete={() => {
+          const cur = activePanelRef.current;
+          const stillFloating =
+            (cur?.type === "launcher" || cur?.type === "clipboard") &&
+            cur.floating;
+          if (floatingCanvasHeldRef.current && !stillFloating) {
+            floatingCanvasHeldRef.current = false;
+            api
+              .setLauncherWindowMode(false, false, false)
+              .then(() => requestAnimationFrame(flushSyncRects))
+              .catch(() => {});
+          } else {
+            syncRects();
+          }
+        }}
+      >
+        {isFloatingOverlay && activePanel && (
+          <div
+            className={`fixed inset-0 z-50 pointer-events-none flex justify-center ${
+              activePanel.type === "clipboard"
+                ? "items-center"
+                : "items-start pt-[calc(50vh-30px)]"
+            }`}
+          >
+            <motion.div
+              ref={floatingLauncherRef}
+              key={`floating-${activePanel.type}`}
+              initial={{ opacity: 0, scale: 0.96, y: 6 }}
+              animate={{
+                opacity: 1,
+                scale: 1,
+                y: 0,
+                transition: { duration: 0.24, ease: EASE_BORDA },
+              }}
+              exit={{
+                opacity: 0,
+                scale: 0.97,
+                y: 4,
+                transition: { duration: 0.2, ease: EASE_CLOSE },
+              }}
+              onAnimationComplete={syncRects}
+              style={{ borderRadius: `${Math.max(16, barR)}px` }}
+              className="pointer-events-auto borda-surface overflow-hidden shadow-[0_24px_64px_rgba(0,0,0,0.85)]"
+            >
+              {activePanel.type === "clipboard" ? (
+                <ClipboardPanel
+                  floating={true}
+                  items={clipboardItems}
+                  onPasteItem={handlePasteClipboardItem}
+                  onTogglePin={(id) =>
+                    api
+                      .togglePinClipboardItem(id)
+                      .then(setClipboardItems)
+                      .catch(() => {})
+                  }
+                  onDeleteItem={(id) =>
+                    api
+                      .deleteClipboardItem(id)
+                      .then(setClipboardItems)
+                      .catch(() => {})
+                  }
+                  onClearAll={() =>
+                    api
+                      .clearClipboardHistory()
+                      .then(setClipboardItems)
+                      .catch(() => {})
+                  }
+                  onDismiss={handleDismissLauncher}
+                />
+              ) : (
+                <CommandPalettePanel
+                  edge={config.edge}
+                  floating={true}
+                  dockApps={dockApps}
+                  launcherApps={launcherApps}
+                  lastFocusedHwndByApp={lastFocusedHwndByApp.current}
+                  onExecuteApp={handleExecuteLauncherApp}
+                  onExecuteCommand={handleExecuteLauncherCommand}
+                  onDismiss={handleDismissLauncher}
+                />
+              )}
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
       {/* ── Hover-Only Grouped Window List Popover ── */}
       <AnimatePresence onExitComplete={syncRects}>
         {visible && !activePanel && !contextMenu && hoveredWindowsApp && (
@@ -1686,24 +2142,60 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* ── Unified Welded Notch Assembly (Fixed-size Panel + Concave Inverted Corners + Bar) ── */}
+      {/* ── Unified Welded Notch Assembly (Dynamic single monolith when narrow pill; concave ears when wider/docked) ── */}
       <motion.div
         key={`assembly-${config.edge}-${config.mode}`}
         initial={false}
         animate={
           visible
-            ? { x: 0, y: 0, opacity: 1 }
+            ? {
+                x: 0,
+                y: 0,
+                opacity: 1,
+                ...(!isDocked && !isVertical
+                  ? {
+                      width:
+                        fuseTargetExpanded && fusedExtent
+                          ? fusedExtent
+                          : fusePanelAndBar
+                            ? fusedRetractExtent
+                            : "auto",
+                    }
+                  : {}),
+                ...(!isDocked && isVertical
+                  ? {
+                      height:
+                        fuseTargetExpanded && fusedExtent
+                          ? fusedExtent
+                          : fusePanelAndBar
+                            ? fusedRetractExtent
+                            : "auto",
+                    }
+                  : {}),
+              }
             : { x: hiddenOffset.x, y: hiddenOffset.y, opacity: 0 }
         }
-        transition={visible ? TRANSITION_OPEN : TRANSITION_CLOSE}
+        transition={{
+          x: visible ? TRANSITION_OPEN : TRANSITION_CLOSE,
+          y: visible ? TRANSITION_OPEN : TRANSITION_CLOSE,
+          opacity: visible ? TRANSITION_OPEN : TRANSITION_CLOSE,
+          width: fuseTargetExpanded
+            ? { duration: 0.36, ease: EASE_BORDA }
+            : { duration: 0.32, ease: EASE_CLOSE },
+          height: fuseTargetExpanded
+            ? { duration: 0.36, ease: EASE_BORDA }
+            : { duration: 0.32, ease: EASE_CLOSE },
+        }}
         onAnimationComplete={syncRects}
-        style={pillMarginStyle}
+        style={assemblyContainerStyle}
         className={`flex ${dockFlexDir} ${
-          isDocked
-            ? isVertical
-              ? "h-full items-stretch"
-              : "w-full items-stretch"
-            : "items-center"
+          fusePanelAndBar
+            ? "borda-surface overflow-hidden items-stretch"
+            : isDocked
+              ? isVertical
+                ? "h-full items-stretch"
+                : "w-full items-stretch"
+              : "items-center overflow-visible"
         }`}
       >
         {/* Welded Fixed-Size Panel: true height/width retraction into the bar edge (ZERO step, ZERO ghost fade!) */}
@@ -1712,13 +2204,19 @@ export default function App() {
           initial={false}
           onExitComplete={() => {
             setPanelExiting(false);
-            syncRects();
+            const queued = pendingWeldedPanelRef.current;
+            if (queued) {
+              pendingWeldedPanelRef.current = null;
+              requestAnimationFrame(() => setActivePanel(queued));
+            } else {
+              syncRects();
+            }
           }}
         >
-          {activePanel && (
+          {weldedPanel && (
             <motion.div
               ref={panelPopoverRef}
-              key={`welded-panel-${activePanel.type}`}
+              key={`welded-panel-${weldedPanel.type}`}
               initial={{ opacity: 0 }}
               animate={{
                 opacity: 1,
@@ -1945,14 +2443,16 @@ export default function App() {
           )}
         </AnimatePresence>
 
-        {/* Main Bar Surface (Pill or Full-Edge Docked) */}
+        {/* Main Bar Surface (Pill or Full-Edge Docked; borderless when fused inside unified monolith) */}
         <div
           ref={barRef}
           style={barWeldedStyle}
           className={`relative overflow-visible shrink-0 z-10 ${
             isDocked
               ? `borda-docked-surface ${dockedSizeClass}`
-              : "borda-surface"
+              : fusePanelAndBar
+                ? "bg-transparent"
+                : "borda-surface"
           }`}
         >
           {mainStrip}
@@ -1981,6 +2481,31 @@ export default function App() {
             }}
             onCloseAll={(app) => {
               app.windows.forEach((w) => api.closeWindow(w.hwnd).catch(() => {}));
+            }}
+            onOpenTrayApp={(item) => {
+              setActivePanel(null);
+              api
+                .activateSystrayItem(item.pid, item.exePath)
+                .catch(() => {});
+            }}
+            onOpenNativeTray={() => {
+              setActivePanel(null);
+              api.openNativeTrayOverflow().catch(() => {});
+            }}
+            onCloseTrayApp={(item) => {
+              api
+                .closeSystrayItem(item.pid, item.exePath)
+                .then(() =>
+                  window.setTimeout(
+                    () =>
+                      api
+                        .getSystrayItems()
+                        .then(setTrayItems)
+                        .catch(() => {}),
+                    350,
+                  ),
+                )
+                .catch(() => {});
             }}
             onOpenSettings={() => {
               setContextMenu(null);

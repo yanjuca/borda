@@ -3,7 +3,9 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AudioState,
   BordaConfig,
+  ClipboardItem,
   HotkeyPayload,
+  LauncherApp,
   MediaState,
   NetworkState,
   NotificationsState,
@@ -34,6 +36,35 @@ export const api = {
   // Layout & Hit-testing (atomic rects + panel open state)
   reportInteractiveRects: (rects: RectF[], hasOpenPanel: boolean) =>
     invoke<void>("report_interactive_rects", { rects, hasOpenPanel }),
+
+  // Command Palette (Launcher)
+  getLauncherItems: (forceRefresh = false) =>
+    invoke<LauncherApp[]>("get_launcher_items", { forceRefresh }),
+  getLauncherIcon: (exePath: string) =>
+    invoke<string | null>("get_launcher_icon", { exePath }),
+  recordAppUsage: (appId: string) =>
+    invoke<void>("record_app_usage", { appId }),
+
+  // Clipboard History (Win + V)
+  getClipboardHistory: () => invoke<ClipboardItem[]>("get_clipboard_history"),
+  pasteClipboardItem: (id: string, autoPaste: boolean) =>
+    invoke<void>("paste_clipboard_item", { id, autoPaste }),
+  togglePinClipboardItem: (id: string) =>
+    invoke<ClipboardItem[]>("toggle_pin_clipboard_item", { id }),
+  deleteClipboardItem: (id: string) =>
+    invoke<ClipboardItem[]>("delete_clipboard_item", { id }),
+  clearClipboardHistory: () =>
+    invoke<ClipboardItem[]>("clear_clipboard_history"),
+  setLauncherWindowMode: (
+    focusable: boolean,
+    floatingOverlay: boolean,
+    restorePrevFocus = false,
+  ) =>
+    invoke<void>("set_launcher_window_mode", {
+      focusable,
+      floatingOverlay,
+      restorePrevFocus,
+    }),
 
   // Windows
   getWindowsSnapshot: () => invoke<WindowSnapshot>("get_windows_snapshot"),
@@ -129,7 +160,7 @@ export const api = {
     pid: number,
     exePath: string,
   ) =>
-    invoke<void>("click_systray_item", {
+    invoke<boolean>("click_systray_item", {
       id,
       button,
       doubleClick,
@@ -156,6 +187,8 @@ export const api = {
     listen<void>("borda://dismiss", () => cb()),
   onTray: (cb: (items: TrayItem[]) => void): Promise<UnlistenFn> =>
     listen<TrayItem[]>("borda://tray", (e) => cb(e.payload)),
+  onClipboard: (cb: (items: ClipboardItem[]) => void): Promise<UnlistenFn> =>
+    listen<ClipboardItem[]>("borda://clipboard", (e) => cb(e.payload)),
   onHotkey: (cb: (payload: HotkeyPayload) => void): Promise<UnlistenFn> =>
     listen<HotkeyPayload>("borda://hotkey", (e) => cb(e.payload)),
   onExternalDragHover: (

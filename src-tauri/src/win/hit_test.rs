@@ -2,6 +2,7 @@ use crate::config::{BarMode, Edge};
 use crate::win::taskbar::MonitorBounds;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -10,9 +11,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow,
+    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
 };
+
+static PREV_FOREGROUND_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +56,7 @@ pub struct HitTestState {
     pub is_fullscreen: bool,
     pub should_dodge: bool,
     pub has_open_panel: bool,
+    pub floating_overlay: bool,
     pub panel_opened_at: Option<Instant>,
     pub interactive_rects: Vec<RectF>,
     pub currently_visible: bool,
@@ -74,6 +79,7 @@ impl HitTestState {
             is_fullscreen: false,
             should_dodge: false,
             has_open_panel: false,
+            floating_overlay: false,
             panel_opened_at: None,
             interactive_rects: Vec::new(),
             currently_visible: true,
@@ -115,14 +121,14 @@ pub fn compute_canvas_for_edge(edge: Edge, monitor: &MonitorBounds) -> (i32, i32
     }
 }
 
-pub fn position_canvas_for_edge(
+pub fn position_canvas_rect(
     app: &AppHandle,
     hwnd_val: isize,
-    edge: Edge,
-    monitor: &MonitorBounds,
-) -> (i32, i32, i32, i32) {
-    let (x, y, w, h) = compute_canvas_for_edge(edge, monitor);
-
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
     // Resize & position via Tauri WebviewWindow first so Tao & WebView2 controller bounds
     // match exact physical pixels (prevents bottom/edge gaps on 125%/150%/175% DPI scaling).
     if let Some(win) = app.get_webview_window("main") {
@@ -141,8 +147,71 @@ pub fn position_canvas_for_edge(
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
         }
     }
+}
 
+pub fn position_canvas_for_edge(
+    app: &AppHandle,
+    hwnd_val: isize,
+    edge: Edge,
+    monitor: &MonitorBounds,
+) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = compute_canvas_for_edge(edge, monitor);
+    position_canvas_rect(app, hwnd_val, x, y, w, h);
     (x, y, w, h)
+}
+
+/// Temporarily toggles `WS_EX_NOACTIVATE` on Borda's main HWND so the Command Palette
+/// can accept real keyboard input without spawning a second WebView2 renderer process.
+pub fn set_window_focusable(hwnd_val: isize, focusable: bool, restore_prev_focus: bool) {
+    if hwnd_val == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if focusable {
+            let fg = GetForegroundWindow();
+            if !fg.is_invalid() && fg.0 as isize != hwnd_val {
+                PREV_FOREGROUND_HWND.store(fg.0 as isize, Ordering::Release);
+            }
+            let next_ex = ex & !(WS_EX_NOACTIVATE.0 as isize);
+            if next_ex != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                );
+            }
+            crate::win::windows::focus_window(hwnd_val as u64);
+        } else {
+            let next_ex = ex | (WS_EX_NOACTIVATE.0 as isize);
+            if next_ex != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                );
+            }
+            let prev = PREV_FOREGROUND_HWND.swap(0, Ordering::AcqRel);
+            if restore_prev_focus && prev != 0 && prev != hwnd_val {
+                let fg = GetForegroundWindow();
+                let prev_hwnd = HWND(prev as *mut std::ffi::c_void);
+                if fg == hwnd && IsWindow(prev_hwnd).as_bool() {
+                    crate::win::windows::focus_window(prev as u64);
+                }
+            }
+        }
+    }
 }
 
 pub fn keep_topmost(hwnd_val: isize) {
@@ -265,7 +334,7 @@ pub fn start_hit_test_loop(app: AppHandle, state: Arc<Mutex<HitTestState>>) {
                 });
 
                 // Keep pointer capture intact while dragging a slider or dock item!
-                if just_clicked && inside_click && st.currently_visible {
+                if just_clicked && inside_click && (st.currently_visible || st.floating_overlay) {
                     dragging_inside = true;
                 }
 
@@ -328,60 +397,65 @@ pub fn start_hit_test_loop(app: AppHandle, state: Arc<Mutex<HitTestState>>) {
                     }
                 };
 
-                let desired_visible = if st.is_fullscreen && st.hide_in_fullscreen {
-                    edge_bump_since = None;
-                    leave_since = None;
-                    false
-                } else if st.mode == BarMode::Docked || !st.intellihide {
-                    edge_bump_since = None;
-                    leave_since = None;
-                    true
-                } else if !st.should_dodge {
-                    edge_bump_since = None;
-                    leave_since = None;
-                    true
-                } else if st.has_open_panel || dragging_inside {
-                    leave_since = None;
-                    true
-                } else if st.currently_visible {
-                    if inside_hover_zone || on_edge {
+                if !st.floating_overlay {
+                    let desired_visible = if st.is_fullscreen && st.hide_in_fullscreen {
+                        edge_bump_since = None;
                         leave_since = None;
-                        true
-                    } else {
-                        let since = leave_since.get_or_insert_with(Instant::now);
-                        since.elapsed() < Duration::from_millis(450)
-                    }
-                } else if on_edge {
-                    let since = edge_bump_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= Duration::from_millis(80) {
-                        leave_since = None;
-                        true
-                    } else {
                         false
-                    }
-                } else {
-                    edge_bump_since = None;
-                    false
-                };
-
-                if desired_visible != st.currently_visible {
-                    st.currently_visible = desired_visible;
-                    let reason = if st.is_fullscreen && st.hide_in_fullscreen {
-                        "fullscreen"
-                    } else if desired_visible {
-                        "active"
+                    } else if st.mode == BarMode::Docked || !st.intellihide {
+                        edge_bump_since = None;
+                        leave_since = None;
+                        true
+                    } else if !st.should_dodge {
+                        edge_bump_since = None;
+                        leave_since = None;
+                        true
+                    } else if st.has_open_panel || dragging_inside {
+                        leave_since = None;
+                        true
+                    } else if st.currently_visible {
+                        if inside_hover_zone || on_edge {
+                            leave_since = None;
+                            true
+                        } else {
+                            let since = leave_since.get_or_insert_with(Instant::now);
+                            since.elapsed() < Duration::from_millis(450)
+                        }
+                    } else if on_edge {
+                        let since = edge_bump_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_millis(80) {
+                            leave_since = None;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
-                        "intellihide"
+                        edge_bump_since = None;
+                        false
                     };
-                    emit_vis = Some(VisibilityPayload {
-                        visible: desired_visible,
-                        reason: reason.to_string(),
-                    });
+
+                    if desired_visible != st.currently_visible {
+                        st.currently_visible = desired_visible;
+                        let reason = if st.is_fullscreen && st.hide_in_fullscreen {
+                            "fullscreen"
+                        } else if desired_visible {
+                            "active"
+                        } else {
+                            "intellihide"
+                        };
+                        emit_vis = Some(VisibilityPayload {
+                            visible: desired_visible,
+                            reason: reason.to_string(),
+                        });
+                    }
                 }
 
                 // Stay click-through during external OS drags so Windows OLE drag-and-drop never cancels!
-                let desired_click_through =
-                    !st.currently_visible || external_drag || (!inside_click && !dragging_inside);
+                let desired_click_through = if st.floating_overlay {
+                    external_drag || (!inside_click && !dragging_inside)
+                } else {
+                    !st.currently_visible || external_drag || (!inside_click && !dragging_inside)
+                };
                 if desired_click_through != st.click_through {
                     st.click_through = desired_click_through;
                     apply_ct = Some(desired_click_through);
