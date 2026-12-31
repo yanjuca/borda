@@ -1,3 +1,4 @@
+use crate::flyout::{AppMenuContext, FlyoutMode, FlyoutView};
 use crate::palette::{PaletteMode, PaletteView};
 use crate::shell::restore_native_shell;
 use crate::win_bridge::{
@@ -12,8 +13,9 @@ use borda_core::win::taskbar;
 use borda_core::win::windows::{self as win_mgr, WindowInfo, WindowSnapshot};
 use gpui::{
     ClickEvent, Context, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    WindowHandle, div, img, prelude::FluentBuilder as _, px, rgb, rgba, size,
+    MouseButton, MouseDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, WindowHandle, div, img,
+    prelude::FluentBuilder as _, px, rgb, rgba, size,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -149,18 +151,21 @@ fn build_dock_groups(cfg: &BordaConfig, snapshot: &WindowSnapshot) -> Vec<DockAp
 pub struct DockView {
     cfg: BordaConfig,
     clock: SharedString,
+    last_snapshot: WindowSnapshot,
     groups: Vec<DockAppGroup>,
     icon_cache: HashMap<String, Arc<Image>>,
     icon_inflight: HashSet<String>,
     last_focused_by_app: HashMap<String, u64>,
     last_layout_size: (i32, i32),
     palette_window: WindowHandle<PaletteView>,
+    flyout_window: WindowHandle<FlyoutView>,
 }
 
 impl DockView {
     pub fn new(
         cfg: BordaConfig,
         palette_window: WindowHandle<PaletteView>,
+        flyout_window: WindowHandle<FlyoutView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -197,15 +202,25 @@ impl DockView {
         let mut this = Self {
             clock: SharedString::from(current_local_time_hm(cfg.clock_24h)),
             cfg,
+            last_snapshot: initial_snapshot,
             groups,
             icon_cache: HashMap::new(),
             icon_inflight: HashSet::new(),
             last_focused_by_app: HashMap::new(),
             last_layout_size: (0, 0),
             palette_window,
+            flyout_window,
         };
         this.sync_icons_and_bounds(window, cx);
         this
+    }
+
+    pub fn set_config(&mut self, next: BordaConfig, window: &mut Window, cx: &mut Context<Self>) {
+        self.cfg = next;
+        self.last_layout_size = (0, 0);
+        self.groups = build_dock_groups(&self.cfg, &self.last_snapshot);
+        self.sync_icons_and_bounds(window, cx);
+        cx.notify();
     }
 
     pub fn update_windows(
@@ -229,7 +244,8 @@ impl DockView {
             }
         }
 
-        self.groups = build_dock_groups(&self.cfg, &snapshot);
+        self.last_snapshot = snapshot;
+        self.groups = build_dock_groups(&self.cfg, &self.last_snapshot);
         self.sync_icons_and_bounds(window, cx);
         cx.notify();
     }
@@ -309,10 +325,10 @@ impl DockView {
                 (monitor.width as f64 / scale, 48.0)
             }
         } else if is_vertical {
-            let h = (item_count * 44.0 + 132.0).min((monitor.height as f64 / scale) - 24.0);
+            let h = (item_count * 44.0 + 168.0).min((monitor.height as f64 / scale) - 24.0);
             (54.0, h)
         } else {
-            let w = (item_count * 44.0 + 158.0).min((monitor.width as f64 / scale) - 24.0);
+            let w = (item_count * 44.0 + 196.0).min((monitor.width as f64 / scale) - 24.0);
             (w, 50.0)
         };
 
@@ -410,6 +426,12 @@ impl DockView {
             palette.open_mode(mode, window, cx);
         });
     }
+
+    fn open_flyout(&self, mode: FlyoutMode, at_cursor: bool, cx: &mut Context<Self>) {
+        let _ = self.flyout_window.update(cx, |flyout, window, cx| {
+            flyout.open_mode(mode, at_cursor, window, cx);
+        });
+    }
 }
 
 impl Render for DockView {
@@ -427,6 +449,12 @@ impl Render for DockView {
         div()
             .size_full()
             .bg(rgba(0x00000000))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
+                    this.open_flyout(FlyoutMode::BarMenu, true, cx);
+                }),
+            )
             .child(
                 div()
                     .size_full()
@@ -462,6 +490,14 @@ impl Render for DockView {
                                 let is_active = g.is_active;
                                 let is_flashing = g.is_flashing;
                                 let g_click = g.clone();
+                                let g_ctx = AppMenuContext {
+                                    id: g.id.clone(),
+                                    name: g.name.clone(),
+                                    exe_path: g.exe_path.clone(),
+                                    args: g.args.clone(),
+                                    is_pinned: g.is_pinned,
+                                    hwnds: g.windows.iter().map(|w| w.hwnd).collect(),
+                                };
 
                                 div()
                                     .id(("dock-app", idx))
@@ -478,6 +514,17 @@ impl Render for DockView {
                                         rgba(0x00000000)
                                     })
                                     .hover(|s| s.bg(rgb(0x222226)))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.open_flyout(
+                                                FlyoutMode::AppMenu(g_ctx.clone()),
+                                                true,
+                                                cx,
+                                            );
+                                        }),
+                                    )
                                     .on_click(cx.listener(move |this, ev: &ClickEvent, _w, _cx| {
                                         let m = ev.modifiers();
                                         this.activate_group(&g_click, m.shift, m.control);
@@ -568,10 +615,33 @@ impl Render for DockView {
                             )
                             .child(
                                 div()
-                                    .px(px(6.0))
+                                    .id("dock-btn-cc")
+                                    .size(px(30.0))
+                                    .rounded(px(9.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgb(0x1f1f23)))
+                                    .text_xs()
+                                    .text_color(rgb(0xa1a1aa))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.open_flyout(FlyoutMode::ControlCenter, false, cx);
+                                    }))
+                                    .child("⚙"),
+                            )
+                            .child(
+                                div()
+                                    .id("dock-btn-clock")
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(9.0))
+                                    .hover(|s| s.bg(rgb(0x1f1f23)))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xf4f4f5))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.open_flyout(FlyoutMode::Calendar, false, cx);
+                                    }))
                                     .child(self.clock.clone()),
                             )
                             .child(

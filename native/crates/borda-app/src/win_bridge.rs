@@ -24,8 +24,10 @@ const BORDA_INJECT_TAG: usize = 0x424F_5244;
 
 static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static PALETTE_HWND: AtomicIsize = AtomicIsize::new(0);
+static FLYOUT_HWND: AtomicIsize = AtomicIsize::new(0);
 static PREV_FOREGROUND_HWND: AtomicIsize = AtomicIsize::new(0);
 static PALETTE_VISIBLE: AtomicBool = AtomicBool::new(false);
+static FLYOUT_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 pub fn hwnd_from_window(window: &Window) -> Option<isize> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -227,6 +229,86 @@ pub fn hide_palette_hwnd(restore_prev: bool) {
 
 pub fn is_palette_visible() -> bool {
     PALETTE_VISIBLE.load(Ordering::SeqCst)
+}
+
+pub fn is_flyout_visible() -> bool {
+    FLYOUT_VISIBLE.load(Ordering::SeqCst)
+}
+
+pub fn configure_flyout_hwnd(hwnd_val: isize) {
+    FLYOUT_HWND.store(hwnd_val, Ordering::SeqCst);
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next_ex = (ex & !(WS_EX_NOACTIVATE.0 as isize))
+            | (WS_EX_TOOLWINDOW.0 as isize)
+            | (WS_EX_TOPMOST.0 as isize);
+        if next_ex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+        }
+        disable_dwm_frame(hwnd);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+pub fn show_flyout_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
+    let hwnd_val = FLYOUT_HWND.load(Ordering::SeqCst);
+    if hwnd_val == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+        FLYOUT_VISIBLE.store(true, Ordering::SeqCst);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            phys_x,
+            phys_y,
+            phys_w.max(1),
+            phys_h.max(1),
+            SWP_FRAMECHANGED,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        disable_dwm_frame(hwnd);
+
+        if !SetForegroundWindow(hwnd).as_bool() {
+            let unlock = [INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                        dwExtraInfo: BORDA_INJECT_TAG,
+                        ..Default::default()
+                    },
+                },
+            }];
+            let _ = SendInput(&unlock, std::mem::size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+pub fn hide_flyout_hwnd() {
+    let hwnd_val = FLYOUT_HWND.load(Ordering::SeqCst);
+    if hwnd_val == 0 {
+        return;
+    }
+    FLYOUT_VISIBLE.store(false, Ordering::SeqCst);
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
 }
 
 pub fn dock_hwnd_val() -> isize {

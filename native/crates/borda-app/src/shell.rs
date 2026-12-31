@@ -1,6 +1,6 @@
 use crate::win_bridge::{
-    dock_hwnd_val, get_cursor_pos_px, get_dock_window_rect, is_palette_visible, keep_dock_topmost,
-    set_dock_visible_hwnd,
+    dock_hwnd_val, get_cursor_pos_px, get_dock_window_rect, is_flyout_visible, is_palette_visible,
+    keep_dock_topmost, set_dock_visible_hwnd,
 };
 use borda_core::config::{BarMode, BordaConfig, Edge};
 use borda_core::events::{CoreEvent, EventSender};
@@ -130,7 +130,7 @@ pub fn start_shell_watcher(cfg: BordaConfig, events: EventSender) {
                 edge_bump_since = None;
                 leave_since = None;
                 true
-            } else if is_palette_visible() {
+            } else if is_palette_visible() || is_flyout_visible() {
                 leave_since = None;
                 true
             } else if let Some((cx, cy)) = get_cursor_pos_px() {

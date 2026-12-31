@@ -2,21 +2,28 @@
 
 mod calc;
 mod dock;
+mod flyout;
 mod palette;
 mod shell;
 mod win_bridge;
 
-use borda_core::config::load_or_create_config;
+use borda_core::config::{BordaConfig, load_or_create_config};
 use borda_core::events::{CoreEvent, create_event_bus};
-use borda_core::win::{clipboard, hotkeys, launcher};
+use borda_core::win::{clipboard, hotkeys, launcher, systray};
 use dock::DockView;
+use flyout::{FlyoutMode, FlyoutView};
 use gpui::{
-    App, AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, point, px, size,
+    App, AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, point, px, size,
 };
 use palette::{PaletteMode, PaletteView};
+use parking_lot::Mutex;
 use shell::{apply_native_shell, restore_native_shell, start_shell_watcher};
-use win_bridge::{configure_dock_hwnd, configure_palette_hwnd, dock_hwnd_val, hwnd_from_window};
+use std::sync::Arc;
+use win_bridge::{
+    configure_dock_hwnd, configure_flyout_hwnd, configure_palette_hwnd, dock_hwnd_val,
+    hwnd_from_window,
+};
 
 fn main() {
     // Elevated keyboard hook helper mode: exits before GPUI ever initializes!
@@ -30,6 +37,9 @@ fn main() {
 
     launcher::prewarm_index_async();
     clipboard::start_clipboard_listener(event_tx.clone(), cfg.clipboard_history_enabled);
+    if cfg.hide_native_taskbar {
+        systray::start_tray_server(event_tx.clone());
+    }
     hotkeys::start_hotkey_hook(
         event_tx.clone(),
         0,
@@ -63,7 +73,45 @@ fn main() {
                 .await
                 .expect("failed to create PaletteWindow");
 
-            // 2) Permanent WS_EX_NOACTIVATE transparent OLED Dock window
+            // Shared handle so FlyoutView config mutations (pin/unpin, Pill/Docked) update DockView live!
+            let dock_handle_slot: Arc<Mutex<Option<WindowHandle<DockView>>>> =
+                Arc::new(Mutex::new(None));
+            let dock_slot_for_cb = Arc::clone(&dock_handle_slot);
+            let on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync> =
+                Arc::new(move |next_cfg: BordaConfig, cx: &mut App| {
+                    if let Some(dock_win) = *dock_slot_for_cb.lock() {
+                        let _ = dock_win.update(cx, |dock, window, cx| {
+                            dock.set_config(next_cfg, window, cx);
+                        });
+                    }
+                });
+
+            // 2) Pre-warmed, hidden, focusable FlyoutWindow (Control Center, Calendar, Context Menus)
+            let flyout_bounds =
+                cx.update(|cx| Bounds::centered(None, size(px(372.0), px(360.0)), cx));
+            let cfg_for_flyout = cfg_for_app.clone();
+            let flyout_window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(flyout_bounds)),
+                        titlebar: None,
+                        focus: false,
+                        show: false,
+                        kind: WindowKind::PopUp,
+                        is_movable: false,
+                        is_resizable: false,
+                        is_minimizable: false,
+                        window_background: WindowBackgroundAppearance::Transparent,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        cx.new(|cx| FlyoutView::new(cfg_for_flyout, on_config_changed, window, cx))
+                    },
+                )
+                .await
+                .expect("failed to create FlyoutWindow");
+
+            // 3) Permanent WS_EX_NOACTIVATE transparent OLED Dock window
             let display_bounds = cx.update(|cx| {
                 cx.primary_display()
                     .map(|d| d.bounds())
@@ -71,7 +119,7 @@ fn main() {
                         Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0)))
                     })
             });
-            let init_w = px(440.0);
+            let init_w = px(480.0);
             let init_h = px(50.0);
             let dock_x = display_bounds.origin.x + (display_bounds.size.width - init_w) / 2.0;
             let dock_y = display_bounds.origin.y + display_bounds.size.height - init_h - px(10.0);
@@ -95,17 +143,25 @@ fn main() {
                         ..Default::default()
                     },
                     move |window, cx| {
-                        cx.new(|cx| DockView::new(cfg_for_dock, palette_window, window, cx))
+                        cx.new(|cx| {
+                            DockView::new(cfg_for_dock, palette_window, flyout_window, window, cx)
+                        })
                     },
                 )
                 .await
                 .expect("failed to create DockWindow");
+            *dock_handle_slot.lock() = Some(dock_window);
 
             // Re-apply DWM/WS_POPUP/ACCENT_DISABLED after GPUI completes open_window setup
             cx.update(|cx| {
                 let _ = palette_window.update(cx, |_, window, _| {
                     if let Some(hwnd) = hwnd_from_window(window) {
                         configure_palette_hwnd(hwnd);
+                    }
+                });
+                let _ = flyout_window.update(cx, |_, window, _| {
+                    if let Some(hwnd) = hwnd_from_window(window) {
+                        configure_flyout_hwnd(hwnd);
                     }
                 });
                 let _ = dock_window.update(cx, |_, window, _| {
@@ -115,11 +171,11 @@ fn main() {
                 });
             });
 
-            // 3) Replace native Windows taskbar & start event-driven window/intellihide watcher
+            // 4) Replace native Windows taskbar & start event-driven window/intellihide watcher
             apply_native_shell(&cfg_for_app, dock_hwnd_val());
             start_shell_watcher(cfg_for_app.clone(), event_tx);
 
-            // 4) Reactive CoreEvent bus -> GPUI views (zero polling!)
+            // 5) Reactive CoreEvent bus -> GPUI views (zero polling!)
             while let Ok(ev) = event_rx.recv().await {
                 match ev {
                     CoreEvent::Hotkey(payload) => match payload.action.as_str() {
@@ -134,6 +190,20 @@ fn main() {
                             cx.update(|cx| {
                                 let _ = palette_window.update(cx, |palette, window, cx| {
                                     palette.open_mode(PaletteMode::Clipboard, window, cx);
+                                });
+                            });
+                        }
+                        "toggle-control-center" => {
+                            cx.update(|cx| {
+                                let _ = flyout_window.update(cx, |flyout, window, cx| {
+                                    flyout.open_mode(FlyoutMode::ControlCenter, false, window, cx);
+                                });
+                            });
+                        }
+                        "toggle-notifications" => {
+                            cx.update(|cx| {
+                                let _ = flyout_window.update(cx, |flyout, window, cx| {
+                                    flyout.open_mode(FlyoutMode::Calendar, false, window, cx);
                                 });
                             });
                         }
@@ -166,7 +236,13 @@ fn main() {
                             });
                         });
                     }
-                    CoreEvent::TrayUpdated(_) => {}
+                    CoreEvent::TrayUpdated(items) => {
+                        cx.update(|cx| {
+                            let _ = flyout_window.update(cx, |flyout, _window, cx| {
+                                flyout.set_tray_items(items, cx);
+                            });
+                        });
+                    }
                 }
             }
         })
