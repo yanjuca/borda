@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    VK_MENU,
+    ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
@@ -266,9 +266,12 @@ pub fn show_flyout_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
         return;
     }
     unsafe {
+        let _ = ReleaseCapture();
         let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
         FLYOUT_VISIBLE.store(true, Ordering::SeqCst);
         let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        disable_dwm_frame(hwnd);
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -278,8 +281,6 @@ pub fn show_flyout_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
             phys_h.max(1),
             SWP_FRAMECHANGED,
         );
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        disable_dwm_frame(hwnd);
 
         if !SetForegroundWindow(hwnd).as_bool() {
             let unlock = [INPUT {

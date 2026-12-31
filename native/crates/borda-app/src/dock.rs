@@ -13,7 +13,7 @@ use borda_core::win::taskbar;
 use borda_core::win::windows::{self as win_mgr, WindowInfo, WindowSnapshot};
 use gpui::{
     ClickEvent, Context, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement as _, Render, SharedString,
+    MouseButton, MouseUpEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, WindowHandle, div, img,
     prelude::FluentBuilder as _, px, rgb, rgba, size,
 };
@@ -449,9 +449,9 @@ impl Render for DockView {
         div()
             .size_full()
             .bg(rgba(0x00000000))
-            .on_mouse_down(
+            .on_mouse_up(
                 MouseButton::Right,
-                cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
+                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
                     this.open_flyout(FlyoutMode::BarMenu, true, cx);
                 }),
             )
@@ -514,9 +514,9 @@ impl Render for DockView {
                                         rgba(0x00000000)
                                     })
                                     .hover(|s| s.bg(rgb(0x222226)))
-                                    .on_mouse_down(
+                                    .on_mouse_up(
                                         MouseButton::Right,
-                                        cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                                        cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
                                             cx.stop_propagation();
                                             this.open_flyout(
                                                 FlyoutMode::AppMenu(g_ctx.clone()),

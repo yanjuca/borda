@@ -17,7 +17,7 @@ use gpui::{
     App, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, img,
-    prelude::FluentBuilder as _, px, rgb, rgba, size,
+    prelude::FluentBuilder as _, px, rgb, rgba,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -115,19 +115,19 @@ fn first_weekday_of_month(year: i32, month: u16) -> u16 {
 fn flyout_dimensions(mode: &FlyoutMode, has_media: bool, has_brightness: bool, has_tray: bool) -> (f32, f32) {
     match mode {
         FlyoutMode::ControlCenter => {
-            let mut h = 290.0;
+            let mut h = 304.0;
             if has_brightness {
-                h += 54.0;
+                h += 58.0;
             }
             if has_media {
-                h += 74.0;
+                h += 76.0;
             }
             if has_tray {
                 h += 56.0;
             }
             (372.0, h)
         }
-        FlyoutMode::Calendar => (360.0, 430.0),
+        FlyoutMode::Calendar => (360.0, 444.0),
         FlyoutMode::AppMenu(ctx) => {
             let rows = 3 + if ctx.hwnds.is_empty() { 0 } else { 1 };
             (236.0, (rows as f32) * 36.0 + 42.0)
@@ -276,7 +276,8 @@ impl FlyoutView {
         let has_tray = !self.tray_items.is_empty();
         let (w, h) = flyout_dimensions(&self.mode, has_media, has_brightness, has_tray);
 
-        window.resize(size(px(w), px(h)));
+        // Single atomic SetWindowPos moves + resizes HWND and notifies GPUI via WM_MOVE/WM_SIZE
+        // (avoids GPUI window.resize() overwriting our anchored Y coordinate!).
         let (px_x, px_y, px_w, px_h) = self.compute_anchored_rect(w, h, at_cursor);
         show_flyout_hwnd_at(px_x, px_y, px_w, px_h);
         window.activate_window();
@@ -284,14 +285,13 @@ impl FlyoutView {
         cx.notify();
 
         match mode {
-            FlyoutMode::ControlCenter => self.refresh_control_center_async(window, cx),
+            FlyoutMode::ControlCenter => self.refresh_control_center_async(cx),
             FlyoutMode::Calendar => self.refresh_notifications_async(cx),
             FlyoutMode::AppMenu(_) | FlyoutMode::BarMenu => {}
         }
     }
 
-    fn refresh_control_center_async(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let window_handle = window.window_handle();
+    fn refresh_control_center_async(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let (aud, med, net, ov, tray) = cx
                 .background_executor()
@@ -316,7 +316,6 @@ impl FlyoutView {
                 flyout.overview = Some(ov);
                 flyout.set_tray_items(tray, cx);
 
-                // Re-adjust height cleanly if media/brightness/tray appeared
                 if matches!(flyout.mode, FlyoutMode::ControlCenter) && is_flyout_visible() {
                     let has_media = flyout.media.as_ref().is_some_and(|m| m.available);
                     let has_brightness = flyout
@@ -326,9 +325,6 @@ impl FlyoutView {
                     let has_tray = !flyout.tray_items.is_empty();
                     let (w, h) = flyout_dimensions(&flyout.mode, has_media, has_brightness, has_tray);
                     let (px_x, px_y, px_w, px_h) = flyout.compute_anchored_rect(w, h, false);
-                    let _ = window_handle.update(cx, |_, window, _| {
-                        window.resize(size(px(w), px(h)));
-                    });
                     show_flyout_hwnd_at(px_x, px_y, px_w, px_h);
                 }
                 cx.notify();
@@ -456,9 +452,9 @@ impl FlyoutView {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .on_click(cx.listener(|this, _ev, window, cx| {
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
                                 let _ = system::toggle_radio("wifi");
-                                this.refresh_control_center_async(window, cx);
+                                this.refresh_control_center_async(cx);
                             }))
                             .child(
                                 div()
@@ -481,9 +477,9 @@ impl FlyoutView {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .on_click(cx.listener(|this, _ev, window, cx| {
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
                                 let _ = system::toggle_radio("bluetooth");
-                                this.refresh_control_center_async(window, cx);
+                                this.refresh_control_center_async(cx);
                             }))
                             .child(
                                 div()
@@ -548,7 +544,7 @@ impl FlyoutView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(0xd4d4d8))
                                     .hover(|s| s.text_color(rgb(0xffffff)))
-                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         if devices.len() > 1 {
                                             let cur = devices
                                                 .iter()
@@ -556,7 +552,7 @@ impl FlyoutView {
                                                 .unwrap_or(0);
                                             let next_dev = &devices[(cur + 1) % devices.len()];
                                             let _ = audio::set_default_audio_device(&next_dev.id);
-                                            this.refresh_control_center_async(window, cx);
+                                            this.refresh_control_center_async(cx);
                                         }
                                     }))
                                     .child(device_name),
@@ -575,9 +571,9 @@ impl FlyoutView {
                                             .bg(if muted { rgb(0x3f1d24) } else { rgb(0x18181b) })
                                             .text_xs()
                                             .text_color(if muted { rgb(0xfca5a5) } else { rgb(0xa1a1aa) })
-                                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
                                                 let _ = audio::set_master_mute(!muted);
-                                                this.refresh_control_center_async(window, cx);
+                                                this.refresh_control_center_async(cx);
                                             }))
                                             .child(if muted { "Mudo" } else { "Som" }),
                                     )
@@ -729,9 +725,9 @@ impl FlyoutView {
                                         .items_center()
                                         .justify_center()
                                         .text_xs()
-                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
                                             let _ = media::media_command("previous");
-                                            this.refresh_control_center_async(window, cx);
+                                            this.refresh_control_center_async(cx);
                                         }))
                                         .child("⏮"),
                                 )
@@ -746,9 +742,9 @@ impl FlyoutView {
                                         .items_center()
                                         .justify_center()
                                         .text_xs()
-                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
                                             let _ = media::media_command("play_pause");
-                                            this.refresh_control_center_async(window, cx);
+                                            this.refresh_control_center_async(cx);
                                         }))
                                         .child(if m.is_playing { "⏸" } else { "▶" }),
                                 )
@@ -763,9 +759,9 @@ impl FlyoutView {
                                         .items_center()
                                         .justify_center()
                                         .text_xs()
-                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
                                             let _ = media::media_command("next");
-                                            this.refresh_control_center_async(window, cx);
+                                            this.refresh_control_center_async(cx);
                                         }))
                                         .child("⏭"),
                                 ),
@@ -1061,7 +1057,7 @@ impl FlyoutView {
                                 .child("Nenhuma notificação pendente"),
                         )
                     })
-                    .children(notifs.into_iter().take(3).enumerate().map(|(idx, n)| {
+                    .children(notifs.into_iter().take(2).enumerate().map(|(idx, n)| {
                         let id = n.id.clone();
                         let hwnd = n.hwnd;
                         let toast_id = n.toast_id;
