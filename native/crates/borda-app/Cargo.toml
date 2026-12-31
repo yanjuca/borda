@@ -1,0 +1,21 @@
+[package]
+name = "borda-native"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+async-channel = "2"
+base64 = "0.22"
+borda-core = { path = "../borda-core" }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+parking_lot = "0.12"
+raw-window-handle = "0.6"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
