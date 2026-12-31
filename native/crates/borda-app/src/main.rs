@@ -1,145 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod calc;
+mod dock;
 mod palette;
+mod shell;
 mod win_bridge;
 
 use borda_core::config::load_or_create_config;
 use borda_core::events::{CoreEvent, create_event_bus};
 use borda_core::win::{clipboard, hotkeys, launcher};
+use dock::DockView;
 use gpui::{
-    App, AppContext as _, Bounds, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point,
-    px, rgb, rgba, size,
+    App, AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, point, px, size,
 };
 use palette::{PaletteMode, PaletteView};
-use std::time::Duration;
-use win_bridge::{
-    configure_dock_hwnd, configure_palette_hwnd, current_local_time_hm, hwnd_from_window,
-};
-
-struct DockView {
-    clock: SharedString,
-    palette_window: WindowHandle<PaletteView>,
-}
-
-impl DockView {
-    fn new(
-        palette_window: WindowHandle<PaletteView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        if let Some(hwnd) = hwnd_from_window(window) {
-            configure_dock_hwnd(hwnd);
-        }
-
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let now = SharedString::from(current_local_time_hm());
-                let keep_going = this.update(cx, |dock, cx| {
-                    if dock.clock != now {
-                        dock.clock = now;
-                        cx.notify();
-                    }
-                });
-                if keep_going.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        Self {
-            clock: SharedString::from(current_local_time_hm()),
-            palette_window,
-        }
-    }
-
-    fn toggle_palette(&self, mode: PaletteMode, cx: &mut Context<Self>) {
-        let _ = self.palette_window.update(cx, |palette, window, cx| {
-            palette.open_mode(mode, window, cx);
-        });
-    }
-}
-
-impl Render for DockView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000000))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .h(px(44.0))
-                    .bg(rgb(0x050507))
-                    .border_1()
-                    .border_color(rgb(0x27272a))
-                    .rounded(px(16.0))
-                    .text_color(rgb(0xf4f4f5))
-                    .child(
-                        div()
-                            .id("dock-btn-launcher")
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(10.0))
-                            .bg(rgb(0x18181b))
-                            .hover(|s| s.bg(rgb(0x27272a)))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.toggle_palette(PaletteMode::Launcher, cx);
-                            }))
-                            .child("⌘ Palette (Win)"),
-                    )
-                    .child(
-                        div()
-                            .id("dock-btn-clipboard")
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(10.0))
-                            .bg(rgb(0x18181b))
-                            .hover(|s| s.bg(rgb(0x27272a)))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.toggle_palette(PaletteMode::Clipboard, cx);
-                            }))
-                            .child("Clipboard (Win+V)"),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xe4e4e7))
-                            .child(self.clock.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("dock-btn-quit")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(8.0))
-                            .hover(|s| s.bg(rgb(0x3f1d24)))
-                            .text_xs()
-                            .text_color(rgb(0xa1a1aa))
-                            .on_click(|_ev, _w, cx| {
-                                hotkeys::shutdown_hotkey_hook();
-                                cx.quit();
-                            })
-                            .child("✕"),
-                    ),
-            )
-    }
-}
+use shell::{apply_native_shell, restore_native_shell, start_shell_watcher};
+use win_bridge::{configure_dock_hwnd, configure_palette_hwnd, dock_hwnd_val, hwnd_from_window};
 
 fn main() {
     // Elevated keyboard hook helper mode: exits before GPUI ever initializes!
@@ -154,13 +31,14 @@ fn main() {
     launcher::prewarm_index_async();
     clipboard::start_clipboard_listener(event_tx.clone(), cfg.clipboard_history_enabled);
     hotkeys::start_hotkey_hook(
-        event_tx,
+        event_tx.clone(),
         0,
         cfg.override_hotkeys,
         cfg.launcher_enabled,
         cfg.clipboard_history_enabled,
     );
 
+    let cfg_for_app = cfg.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         cx.spawn(async move |cx| {
             // 1) Pre-warmed, hidden, focusable Command Palette + Clipboard window
@@ -185,7 +63,7 @@ fn main() {
                 .await
                 .expect("failed to create PaletteWindow");
 
-            // 2) Permanent WS_EX_NOACTIVATE transparent OLED Dock Pill window
+            // 2) Permanent WS_EX_NOACTIVATE transparent OLED Dock window
             let display_bounds = cx.update(|cx| {
                 cx.primary_display()
                     .map(|d| d.bounds())
@@ -193,17 +71,18 @@ fn main() {
                         Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0)))
                     })
             });
-            let dock_w = px(390.0);
-            let dock_h = px(46.0);
-            let dock_x = display_bounds.origin.x + (display_bounds.size.width - dock_w) / 2.0;
-            let dock_y = display_bounds.origin.y + display_bounds.size.height - dock_h - px(14.0);
+            let init_w = px(440.0);
+            let init_h = px(50.0);
+            let dock_x = display_bounds.origin.x + (display_bounds.size.width - init_w) / 2.0;
+            let dock_y = display_bounds.origin.y + display_bounds.size.height - init_h - px(10.0);
 
+            let cfg_for_dock = cfg_for_app.clone();
             let dock_window = cx
                 .open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                             point(dock_x, dock_y),
-                            size(dock_w, dock_h),
+                            size(init_w, init_h),
                         ))),
                         titlebar: None,
                         focus: false,
@@ -215,7 +94,9 @@ fn main() {
                         window_background: WindowBackgroundAppearance::Transparent,
                         ..Default::default()
                     },
-                    move |window, cx| cx.new(|cx| DockView::new(palette_window, window, cx)),
+                    move |window, cx| {
+                        cx.new(|cx| DockView::new(cfg_for_dock, palette_window, window, cx))
+                    },
                 )
                 .await
                 .expect("failed to create DockWindow");
@@ -234,27 +115,54 @@ fn main() {
                 });
             });
 
-            // 3) Reactive CoreEvent bus -> GPUI views (zero polling!)
+            // 3) Replace native Windows taskbar & start event-driven window/intellihide watcher
+            apply_native_shell(&cfg_for_app, dock_hwnd_val());
+            start_shell_watcher(cfg_for_app.clone(), event_tx);
+
+            // 4) Reactive CoreEvent bus -> GPUI views (zero polling!)
             while let Ok(ev) = event_rx.recv().await {
                 match ev {
-                    CoreEvent::Hotkey(payload) => {
-                        let mode = match payload.action.as_str() {
-                            "toggle-launcher" => Some(PaletteMode::Launcher),
-                            "toggle-clipboard" => Some(PaletteMode::Clipboard),
-                            _ => None,
-                        };
-                        if let Some(mode) = mode {
+                    CoreEvent::Hotkey(payload) => match payload.action.as_str() {
+                        "toggle-launcher" => {
                             cx.update(|cx| {
                                 let _ = palette_window.update(cx, |palette, window, cx| {
-                                    palette.open_mode(mode, window, cx);
+                                    palette.open_mode(PaletteMode::Launcher, window, cx);
                                 });
                             });
                         }
-                    }
+                        "toggle-clipboard" => {
+                            cx.update(|cx| {
+                                let _ = palette_window.update(cx, |palette, window, cx| {
+                                    palette.open_mode(PaletteMode::Clipboard, window, cx);
+                                });
+                            });
+                        }
+                        "activate-index" => {
+                            if let Some(idx) = payload.index {
+                                cx.update(|cx| {
+                                    let _ = dock_window.update(cx, |dock, _window, _cx| {
+                                        dock.activate_index(idx);
+                                    });
+                                });
+                            }
+                        }
+                        _ => {}
+                    },
                     CoreEvent::ClipboardUpdated(items) => {
                         cx.update(|cx| {
                             let _ = palette_window.update(cx, |palette, _window, cx| {
                                 palette.set_clipboard_items(items, cx);
+                            });
+                        });
+                    }
+                    CoreEvent::WindowsUpdated(snapshot) => {
+                        let open_wins = snapshot.windows.clone();
+                        cx.update(|cx| {
+                            let _ = dock_window.update(cx, |dock, window, cx| {
+                                dock.update_windows(snapshot, window, cx);
+                            });
+                            let _ = palette_window.update(cx, |palette, _window, cx| {
+                                palette.set_open_windows(open_wins, cx);
                             });
                         });
                     }
@@ -264,4 +172,6 @@ fn main() {
         })
         .detach();
     });
+
+    restore_native_shell();
 }

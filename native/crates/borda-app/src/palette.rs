@@ -6,7 +6,7 @@ use crate::win_bridge::{
 use base64::Engine as _;
 use borda_core::win::clipboard::{self, ClipboardItem};
 use borda_core::win::launcher::{self, LauncherApp};
-use borda_core::win::windows as win_mgr;
+use borda_core::win::windows::{self as win_mgr, WindowInfo};
 use gpui::{
     App, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
@@ -31,8 +31,37 @@ enum DisplayRow {
         expr: String,
         result: String,
     },
-    App(LauncherApp),
+    App {
+        app: LauncherApp,
+        open_hwnd: Option<u64>,
+    },
     Clip(ClipboardItem),
+}
+
+fn find_open_hwnd_for_app(app: &LauncherApp, open_windows: &[WindowInfo]) -> Option<u64> {
+    let id_l = app.id.to_lowercase();
+    let exe_l = app.exe_path.to_lowercase();
+    let exe_name = std::path::Path::new(&exe_l)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let name_l = app.name.to_lowercase();
+
+    open_windows
+        .iter()
+        .find(|w| {
+            let w_id = w.app_id.to_lowercase();
+            let w_exe = w.exe_path.to_lowercase();
+            let w_exe_name = std::path::Path::new(&w_exe)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            (!id_l.is_empty() && w_id == id_l)
+                || (!exe_l.is_empty() && w_exe == exe_l)
+                || (!exe_name.is_empty() && exe_name != "explorer.exe" && w_exe_name == exe_name)
+                || (!name_l.is_empty() && w.app_name.to_lowercase() == name_l)
+        })
+        .map(|w| w.hwnd)
 }
 
 fn decode_data_url_image(data_url: &str) -> Option<Arc<Image>> {
@@ -98,6 +127,7 @@ pub struct PaletteView {
     query: String,
     selected_idx: usize,
     apps: Vec<LauncherApp>,
+    open_windows: Vec<WindowInfo>,
     clipboard_items: Vec<ClipboardItem>,
     icon_cache: HashMap<String, Arc<Image>>,
     icon_inflight: HashSet<String>,
@@ -128,6 +158,7 @@ impl PaletteView {
             query: String::new(),
             selected_idx: 0,
             apps: Vec::new(),
+            open_windows: Vec::new(),
             clipboard_items: clipboard::get_clipboard_history(),
             icon_cache: HashMap::new(),
             icon_inflight: HashSet::new(),
@@ -138,6 +169,13 @@ impl PaletteView {
         this.cache_clipboard_thumbs();
         this.refresh_apps_async(cx);
         this
+    }
+
+    pub fn set_open_windows(&mut self, windows: Vec<WindowInfo>, cx: &mut Context<Self>) {
+        self.open_windows = windows;
+        if is_palette_visible() && self.mode == PaletteMode::Launcher {
+            cx.notify();
+        }
     }
 
     pub fn set_clipboard_items(&mut self, items: Vec<ClipboardItem>, cx: &mut Context<Self>) {
@@ -177,7 +215,7 @@ impl PaletteView {
         let rows = self.build_rows();
         let mut to_fetch = Vec::new();
         for row in rows.into_iter().take(12) {
-            if let DisplayRow::App(app) = row {
+            if let DisplayRow::App { app, .. } = row {
                 if !self.icon_cache.contains_key(&app.exe_path)
                     && !self.icon_inflight.contains(&app.exe_path)
                 {
@@ -273,7 +311,11 @@ impl PaletteView {
                     .collect();
                 scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
                 for (_, app) in scored.into_iter().take(40) {
-                    rows.push(DisplayRow::App(app.clone()));
+                    let open_hwnd = find_open_hwnd_for_app(app, &self.open_windows);
+                    rows.push(DisplayRow::App {
+                        app: app.clone(),
+                        open_hwnd,
+                    });
                 }
                 rows
             }
@@ -299,20 +341,26 @@ impl PaletteView {
         }
     }
 
-    fn activate_row(&mut self, row: DisplayRow, cx: &mut Context<Self>) {
+    fn activate_row(&mut self, row: DisplayRow, shift: bool, ctrl: bool, cx: &mut Context<Self>) {
         match row {
             DisplayRow::Calc { result, .. } => {
                 let _ = clipboard::copy_text_to_clipboard(&result);
                 self.dismiss(true, cx);
             }
-            DisplayRow::App(app) => {
+            DisplayRow::App { app, open_hwnd } => {
                 self.dismiss(false, cx);
                 let id = app.id.clone();
                 let exe = app.exe_path.clone();
                 let args = app.args.clone();
                 std::thread::spawn(move || {
                     launcher::record_app_usage(&id);
-                    let _ = win_mgr::launch_app(&exe, args.as_deref());
+                    if ctrl && shift {
+                        let _ = win_mgr::launch_app_elevated(&exe, args.as_deref());
+                    } else if shift || open_hwnd.is_none() {
+                        let _ = win_mgr::launch_app(&exe, args.as_deref());
+                    } else if let Some(hwnd) = open_hwnd {
+                        win_mgr::focus_window(hwnd);
+                    }
                 });
             }
             DisplayRow::Clip(item) => {
@@ -369,7 +417,7 @@ impl PaletteView {
             }
             "enter" => {
                 if let Some(row) = rows.get(self.selected_idx).cloned() {
-                    self.activate_row(row, cx);
+                    self.activate_row(row, event.keystroke.modifiers.shift, ctrl, cx);
                 }
             }
             "backspace" => {
@@ -597,7 +645,7 @@ impl Render for PaletteView {
                                             rgb(0x0d1117)
                                         })
                                         .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                            this.activate_row(row_for_click.clone(), cx);
+                                            this.activate_row(row_for_click.clone(), false, false, cx);
                                         }))
                                         .child(
                                             div()
@@ -640,7 +688,8 @@ impl Render for PaletteView {
                                                         .child("Copiar"),
                                                 ),
                                         ),
-                                    DisplayRow::App(app) => {
+                                    DisplayRow::App { app, open_hwnd } => {
+                                        let is_open = open_hwnd.is_some();
                                         let icon = self.icon_cache.get(&app.exe_path).cloned();
                                         let initial: String = app
                                             .name
@@ -663,8 +712,9 @@ impl Render for PaletteView {
                                                 rgba(0x00000000)
                                             })
                                             .hover(|s| s.bg(rgb(0x141417)))
-                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                this.activate_row(row_for_click.clone(), cx);
+                                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
+                                                let m = ev.modifiers();
+                                                this.activate_row(row_for_click.clone(), m.shift, m.control, cx);
                                             }))
                                             .child(
                                                 div()
@@ -709,17 +759,41 @@ impl Render for PaletteView {
                                             )
                                             .child(
                                                 div()
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(rgb(0x27272a))
-                                                    .text_xs()
-                                                    .text_color(rgb(0xa1a1aa))
-                                                    .child(if app.launch_count > 0 {
-                                                        SharedString::from("Recente")
-                                                    } else {
-                                                        SharedString::from("App")
-                                                    }),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .when(is_open, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .size(px(6.0))
+                                                                .rounded(px(99.0))
+                                                                .bg(rgb(0x38bdf8)),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .px(px(7.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(if is_open {
+                                                                rgb(0x16202a)
+                                                            } else {
+                                                                rgb(0x27272a)
+                                                            })
+                                                            .text_xs()
+                                                            .text_color(if is_open {
+                                                                rgb(0x7dd3fc)
+                                                            } else {
+                                                                rgb(0xa1a1aa)
+                                                            })
+                                                            .child(if is_open {
+                                                                SharedString::from("Aberto")
+                                                            } else if app.launch_count > 0 {
+                                                                SharedString::from("Recente")
+                                                            } else {
+                                                                SharedString::from("App")
+                                                            }),
+                                                    ),
                                             )
                                     }
                                     DisplayRow::Clip(item) => {
@@ -743,7 +817,7 @@ impl Render for PaletteView {
                                             })
                                             .hover(|s| s.bg(rgb(0x141417)))
                                             .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                this.activate_row(row_for_click.clone(), cx);
+                                                this.activate_row(row_for_click.clone(), false, false, cx);
                                             }))
                                             .child(
                                                 div()

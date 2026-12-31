@@ -2,7 +2,7 @@ use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::core::PCSTR;
-use windows::Win32::Foundation::{BOOL, HWND};
+use windows::Win32::Foundation::{BOOL, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
     DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -13,11 +13,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, GetForegroundWindow, GetWindowLongPtrW, IsWindow,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ASFW_ANY, GWL_EXSTYLE,
-    GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    AllowSetForegroundWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    IsWindow, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ASFW_ANY,
+    GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const BORDA_INJECT_TAG: usize = 0x424F_5244;
@@ -229,8 +229,108 @@ pub fn is_palette_visible() -> bool {
     PALETTE_VISIBLE.load(Ordering::SeqCst)
 }
 
-pub fn current_local_time_hm() -> String {
+pub fn dock_hwnd_val() -> isize {
+    DOCK_HWND.load(Ordering::SeqCst)
+}
+
+pub fn keep_dock_topmost() {
+    let hwnd_val = DOCK_HWND.load(Ordering::SeqCst);
+    if hwnd_val == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+
+pub fn set_dock_visible_hwnd(visible: bool) {
+    let hwnd_val = DOCK_HWND.load(Ordering::SeqCst);
+    if hwnd_val == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+        let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        if visible {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+}
+
+pub fn position_dock_hwnd_physical(x: i32, y: i32, w: i32, h: i32) {
+    let hwnd_val = DOCK_HWND.load(Ordering::SeqCst);
+    if hwnd_val == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w.max(1),
+            h.max(1),
+            SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn get_dock_window_rect() -> Option<[i32; 4]> {
+    let hwnd_val = DOCK_HWND.load(Ordering::SeqCst);
+    if hwnd_val == 0 {
+        return None;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_ok() {
+            Some([r.left, r.top, r.right, r.bottom])
+        } else {
+            None
+        }
+    }
+}
+
+pub fn get_cursor_pos_px() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn current_local_time_hm(clock_24h: bool) -> String {
     use windows::Win32::System::SystemInformation::GetLocalTime;
     let st = unsafe { GetLocalTime() };
-    format!("{:02}:{:02}", st.wHour, st.wMinute)
+    if clock_24h {
+        format!("{:02}:{:02}", st.wHour, st.wMinute)
+    } else {
+        let suffix = if st.wHour >= 12 { "PM" } else { "AM" };
+        let h12 = match st.wHour % 12 {
+            0 => 12,
+            h => h,
+        };
+        format!("{}:{:02} {}", h12, st.wMinute, suffix)
+    }
 }
