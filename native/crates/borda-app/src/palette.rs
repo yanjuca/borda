@@ -1,7 +1,7 @@
 use crate::calc::eval_math;
 use crate::win_bridge::{
-    configure_palette_hwnd, dock_hwnd_val, get_dock_window_rect, hide_palette_hwnd,
-    hwnd_from_window, is_palette_visible, show_palette_hwnd_at,
+    configure_palette_hwnd, dock_hwnd_val, get_dock_window_rect, hide_flyout_hwnd,
+    hide_palette_hwnd, hwnd_from_window, is_palette_visible, show_palette_hwnd_at,
 };
 use base64::Engine as _;
 use borda_core::config::{BarMode, BordaConfig, Edge};
@@ -454,10 +454,14 @@ impl PaletteView {
     }
 
     pub fn open_mode(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        // Always close any open Flyout (Control Center, Calendar, Context Menu, Window Preview)
+        hide_flyout_hwnd();
+
         if is_palette_visible() && self.mode == mode {
             self.dismiss(true, cx);
             return;
         }
+        let was_visible = is_palette_visible();
         self.mode = mode;
         self.query.clear();
         self.selected_idx = 0;
@@ -472,10 +476,21 @@ impl PaletteView {
         }
 
         let (px_x, px_y, px_w, px_h) = self.compute_target_rect();
-        show_palette_hwnd_at(px_x, px_y, px_w, px_h);
-        window.activate_window();
-        window.focus(&self.focus_handle, cx);
+        let focus = self.focus_handle.clone();
         cx.notify();
+
+        if was_visible {
+            show_palette_hwnd_at(px_x, px_y, px_w, px_h);
+            window.activate_window();
+            window.focus(&focus, cx);
+        } else {
+            // Paint the fresh mode frame BEFORE ShowWindow so stale backbuffers NEVER flash!
+            window.on_next_frame(move |window, cx| {
+                show_palette_hwnd_at(px_x, px_y, px_w, px_h);
+                window.activate_window();
+                window.focus(&focus, cx);
+            });
+        }
     }
 
     pub fn dismiss(&mut self, restore_prev: bool, cx: &mut Context<Self>) {

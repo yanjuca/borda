@@ -178,7 +178,6 @@ pub fn show_palette_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) 
         let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
         PALETTE_VISIBLE.store(true, Ordering::SeqCst);
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let _ = ShowWindow(hwnd, SW_SHOW);
         disable_dwm_frame(hwnd);
         let _ = SetWindowPos(
             hwnd,
@@ -187,8 +186,9 @@ pub fn show_palette_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) 
             phys_y,
             phys_w.max(1),
             phys_h.max(1),
-            SWP_FRAMECHANGED,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+        let _ = ShowWindow(hwnd, SW_SHOW);
 
         if !SetForegroundWindow(hwnd).as_bool() {
             let unlock = [INPUT {
@@ -270,7 +270,6 @@ pub fn show_flyout_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
         let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
         FLYOUT_VISIBLE.store(true, Ordering::SeqCst);
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let _ = ShowWindow(hwnd, SW_SHOW);
         disable_dwm_frame(hwnd);
         let _ = SetWindowPos(
             hwnd,
@@ -279,8 +278,9 @@ pub fn show_flyout_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
             phys_y,
             phys_w.max(1),
             phys_h.max(1),
-            SWP_FRAMECHANGED,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+        let _ = ShowWindow(hwnd, SW_SHOW);
 
         if !SetForegroundWindow(hwnd).as_bool() {
             let unlock = [INPUT {
@@ -308,7 +308,6 @@ pub fn show_flyout_hwnd_noactivate(phys_x: i32, phys_y: i32, phys_w: i32, phys_h
     unsafe {
         let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
         FLYOUT_VISIBLE.store(true, Ordering::SeqCst);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         disable_dwm_frame(hwnd);
         let _ = SetWindowPos(
             hwnd,
@@ -319,6 +318,7 @@ pub fn show_flyout_hwnd_noactivate(phys_x: i32, phys_y: i32, phys_w: i32, phys_h
             phys_h.max(1),
             SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 }
 

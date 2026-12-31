@@ -1,8 +1,8 @@
 use crate::shell::{apply_native_shell, restore_native_shell};
 use crate::win_bridge::{
     configure_flyout_hwnd, dock_hwnd_val, get_cursor_pos_px, get_dock_window_rect,
-    hide_flyout_hwnd, hwnd_from_window, is_flyout_visible, show_flyout_hwnd_at,
-    show_flyout_hwnd_noactivate,
+    hide_flyout_hwnd, hide_palette_hwnd, hwnd_from_window, is_flyout_visible, is_palette_visible,
+    show_flyout_hwnd_at, show_flyout_hwnd_noactivate,
 };
 use base64::Engine as _;
 use borda_core::config::{self, BarMode, BordaConfig, Edge, PinnedApp};
@@ -16,8 +16,9 @@ use borda_core::win::taskbar;
 use borda_core::win::windows::{self as win_mgr, WindowInfo};
 use gpui::{
     Animation, AnimationExt as _, App, Context, FocusHandle, Focusable, FontWeight, Image,
-    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Subscription, Window, div,
     ease_out_quint, img, prelude::FluentBuilder as _, px, rgb, rgba,
 };
 use std::collections::HashMap;
@@ -124,27 +125,28 @@ fn first_weekday_of_month(year: i32, month: u16) -> u16 {
 fn flyout_dimensions(mode: &FlyoutMode, has_media: bool, has_brightness: bool, has_tray: bool) -> (f32, f32) {
     match mode {
         FlyoutMode::ControlCenter => {
-            let mut h = 304.0;
+            // Exact non-clipping budget: 24px card pad + 56px toggles + 68px audio + 34px footer + gaps
+            let mut h = 232.0;
             if has_brightness {
-                h += 58.0;
+                h += 62.0;
             }
             if has_media {
                 h += 76.0;
             }
             if has_tray {
-                h += 56.0;
+                h += 58.0;
             }
-            (372.0, h)
+            (376.0, h)
         }
-        FlyoutMode::Calendar => (360.0, 444.0),
+        FlyoutMode::Calendar => (360.0, 448.0),
         FlyoutMode::AppMenu(ctx) => {
             let rows = 3 + if ctx.hwnds.is_empty() { 0 } else { 1 };
-            (236.0, (rows as f32) * 36.0 + 42.0)
+            (236.0, (rows as f32) * 36.0 + 44.0)
         }
         FlyoutMode::BarMenu => (236.0, 214.0),
         FlyoutMode::WindowPreview(ctx) => {
             let count = ctx.windows.len().clamp(1, 3) as f32;
-            (count * 188.0 + 24.0, 162.0)
+            (count * 192.0 + 28.0, 178.0)
         }
     }
 }
@@ -153,6 +155,7 @@ pub struct FlyoutView {
     cfg: BordaConfig,
     mode: FlyoutMode,
     open_seq: usize,
+    refresh_seq: u64,
     audio: Option<AudioState>,
     media: Option<MediaState>,
     network: Option<NetworkState>,
@@ -196,6 +199,7 @@ impl FlyoutView {
             cfg,
             mode: FlyoutMode::ControlCenter,
             open_seq: 0,
+            refresh_seq: 0,
             audio: None,
             media: None,
             network: None,
@@ -230,18 +234,30 @@ impl FlyoutView {
         }
     }
 
-    pub fn open_window_preview(&mut self, ctx: WindowPreviewContext, cx: &mut Context<Self>) {
-        if self.is_showing_interactive_flyout() || ctx.windows.is_empty() {
+    pub fn open_window_preview(
+        &mut self,
+        ctx: WindowPreviewContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_showing_interactive_flyout() || is_palette_visible() || ctx.windows.is_empty() {
             return;
         }
         let hwnds: Vec<u64> = ctx.windows.iter().take(3).map(|w| w.hwnd).collect();
         self.mode = FlyoutMode::WindowPreview(ctx);
         self.open_seq = self.open_seq.wrapping_add(1);
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        let req_seq = self.refresh_seq;
 
         let (w, h) = flyout_dimensions(&self.mode, false, false, false);
         let (px_x, px_y, px_w, px_h) = self.compute_anchored_rect(w, h, true);
-        show_flyout_hwnd_noactivate(px_x, px_y, px_w, px_h);
         cx.notify();
+        // Paint WindowPreview into DirectX backbuffer BEFORE showing -> zero stale Calendar/CC flash!
+        window.on_next_frame(move |_window, _cx| {
+            if !is_palette_visible() {
+                show_flyout_hwnd_noactivate(px_x, px_y, px_w, px_h);
+            }
+        });
 
         // Capture real DWM thumbnails asynchronously on background thread
         cx.spawn(async move |this, cx| {
@@ -259,6 +275,9 @@ impl FlyoutView {
                 })
                 .await;
             let _ = this.update(cx, |flyout, cx| {
+                if flyout.refresh_seq != req_seq {
+                    return;
+                }
                 let mut changed = false;
                 for (h, img) in captured {
                     if let Some(img) = img {
@@ -341,6 +360,9 @@ impl FlyoutView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Strictly mutually exclusive with Command Palette / Clipboard!
+        hide_palette_hwnd(false);
+
         let same_toggle = is_flyout_visible()
             && matches!(
                 (&self.mode, &mode),
@@ -348,25 +370,35 @@ impl FlyoutView {
                     | (FlyoutMode::Calendar, FlyoutMode::Calendar)
             );
         if same_toggle {
+            self.refresh_seq = self.refresh_seq.wrapping_add(1);
             hide_flyout_hwnd();
             cx.notify();
             return;
         }
 
+        // Hide briefly if switching from another mode so stale previous pixels never flash!
+        if is_flyout_visible() {
+            hide_flyout_hwnd();
+        }
+
         self.mode = mode.clone();
         self.open_seq = self.open_seq.wrapping_add(1);
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let has_media = self.media.as_ref().is_some_and(|m| m.available);
         let has_brightness = self.overview.as_ref().is_some_and(|o| o.brightness.supported);
         let has_tray = !self.tray_items.is_empty();
         let (w, h) = flyout_dimensions(&self.mode, has_media, has_brightness, has_tray);
 
-        // Single atomic SetWindowPos moves + resizes HWND and notifies GPUI via WM_MOVE/WM_SIZE
-        // (avoids GPUI window.resize() overwriting our anchored Y coordinate!).
         let (px_x, px_y, px_w, px_h) = self.compute_anchored_rect(w, h, at_cursor);
-        show_flyout_hwnd_at(px_x, px_y, px_w, px_h);
-        window.activate_window();
-        window.focus(&self.focus_handle, cx);
+        let focus = self.focus_handle.clone();
         cx.notify();
+
+        // Render the fresh mode frame BEFORE ShowWindow -> zero stale ControlCenter/Calendar flash!
+        window.on_next_frame(move |window, cx| {
+            show_flyout_hwnd_at(px_x, px_y, px_w, px_h);
+            window.activate_window();
+            window.focus(&focus, cx);
+        });
 
         match mode {
             FlyoutMode::ControlCenter => self.refresh_control_center_async(cx),
@@ -375,7 +407,9 @@ impl FlyoutView {
         }
     }
 
-    fn refresh_control_center_async(&self, cx: &mut Context<Self>) {
+    fn refresh_control_center_async(&mut self, cx: &mut Context<Self>) {
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        let req_seq = self.refresh_seq;
         cx.spawn(async move |this, cx| {
             let (aud, med, net, ov, tray) = cx
                 .background_executor()
@@ -390,6 +424,13 @@ impl FlyoutView {
                 .await;
 
             let _ = this.update(cx, |flyout, cx| {
+                // Ignore stale refreshes if flyout was closed or switched to another mode!
+                if flyout.refresh_seq != req_seq
+                    || !matches!(flyout.mode, FlyoutMode::ControlCenter)
+                    || !is_flyout_visible()
+                {
+                    return;
+                }
                 flyout.audio = aud;
                 flyout.media_thumb = med
                     .thumbnail_data_url
@@ -400,18 +441,36 @@ impl FlyoutView {
                 flyout.overview = Some(ov);
                 flyout.set_tray_items(tray, cx);
 
-                if matches!(flyout.mode, FlyoutMode::ControlCenter) && is_flyout_visible() {
-                    let has_media = flyout.media.as_ref().is_some_and(|m| m.available);
-                    let has_brightness = flyout
-                        .overview
-                        .as_ref()
-                        .is_some_and(|o| o.brightness.supported);
-                    let has_tray = !flyout.tray_items.is_empty();
-                    let (w, h) = flyout_dimensions(&flyout.mode, has_media, has_brightness, has_tray);
-                    let (px_x, px_y, px_w, px_h) = flyout.compute_anchored_rect(w, h, false);
-                    show_flyout_hwnd_at(px_x, px_y, px_w, px_h);
-                }
+                let has_media = flyout.media.as_ref().is_some_and(|m| m.available);
+                let has_brightness = flyout
+                    .overview
+                    .as_ref()
+                    .is_some_and(|o| o.brightness.supported);
+                let has_tray = !flyout.tray_items.is_empty();
+                let (w, h) = flyout_dimensions(&flyout.mode, has_media, has_brightness, has_tray);
+                let (px_x, px_y, px_w, px_h) = flyout.compute_anchored_rect(w, h, false);
+                show_flyout_hwnd_at(px_x, px_y, px_w, px_h);
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_bg_and_refresh_cc(&mut self, work: impl FnOnce() + Send + 'static, cx: &mut Context<Self>) {
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        let req_seq = self.refresh_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().spawn(async move { work() }).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            let _ = this.update(cx, |flyout, cx| {
+                if flyout.refresh_seq == req_seq
+                    && matches!(flyout.mode, FlyoutMode::ControlCenter)
+                    && is_flyout_visible()
+                {
+                    flyout.refresh_control_center_async(cx);
+                }
             });
         })
         .detach();
@@ -537,8 +596,9 @@ impl FlyoutView {
                             .flex_col()
                             .gap(px(2.0))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
-                                let _ = system::toggle_radio("wifi");
-                                this.refresh_control_center_async(cx);
+                                this.run_bg_and_refresh_cc(|| {
+                                    let _ = system::toggle_radio("wifi");
+                                }, cx);
                             }))
                             .child(
                                 div()
@@ -562,8 +622,9 @@ impl FlyoutView {
                             .flex_col()
                             .gap(px(2.0))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
-                                let _ = system::toggle_radio("bluetooth");
-                                this.refresh_control_center_async(cx);
+                                this.run_bg_and_refresh_cc(|| {
+                                    let _ = system::toggle_radio("bluetooth");
+                                }, cx);
                             }))
                             .child(
                                 div()
@@ -634,9 +695,10 @@ impl FlyoutView {
                                                 .iter()
                                                 .position(|d| d.is_default)
                                                 .unwrap_or(0);
-                                            let next_dev = &devices[(cur + 1) % devices.len()];
-                                            let _ = audio::set_default_audio_device(&next_dev.id);
-                                            this.refresh_control_center_async(cx);
+                                            let next_id = devices[(cur + 1) % devices.len()].id.clone();
+                                            this.run_bg_and_refresh_cc(move || {
+                                                let _ = audio::set_default_audio_device(&next_id);
+                                            }, cx);
                                         }
                                     }))
                                     .child(device_name),
@@ -656,8 +718,9 @@ impl FlyoutView {
                                             .text_xs()
                                             .text_color(if muted { rgb(0xfca5a5) } else { rgb(0xa1a1aa) })
                                             .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                                let _ = audio::set_master_mute(!muted);
-                                                this.refresh_control_center_async(cx);
+                                                this.run_bg_and_refresh_cc(move || {
+                                                    let _ = audio::set_master_mute(!muted);
+                                                }, cx);
                                             }))
                                             .child(if muted { "Mudo" } else { "Som" }),
                                     )
@@ -810,8 +873,9 @@ impl FlyoutView {
                                         .justify_center()
                                         .text_xs()
                                         .on_click(cx.listener(|this, _ev, _window, cx| {
-                                            let _ = media::media_command("previous");
-                                            this.refresh_control_center_async(cx);
+                                            this.run_bg_and_refresh_cc(|| {
+                                                let _ = media::media_command("previous");
+                                            }, cx);
                                         }))
                                         .child("⏮"),
                                 )
@@ -827,8 +891,9 @@ impl FlyoutView {
                                         .justify_center()
                                         .text_xs()
                                         .on_click(cx.listener(|this, _ev, _window, cx| {
-                                            let _ = media::media_command("play_pause");
-                                            this.refresh_control_center_async(cx);
+                                            this.run_bg_and_refresh_cc(|| {
+                                                let _ = media::media_command("play_pause");
+                                            }, cx);
                                         }))
                                         .child(if m.is_playing { "⏸" } else { "▶" }),
                                 )
@@ -844,8 +909,9 @@ impl FlyoutView {
                                         .justify_center()
                                         .text_xs()
                                         .on_click(cx.listener(|this, _ev, _window, cx| {
-                                            let _ = media::media_command("next");
-                                            this.refresh_control_center_async(cx);
+                                            this.run_bg_and_refresh_cc(|| {
+                                                let _ = media::media_command("next");
+                                            }, cx);
                                         }))
                                         .child("⏭"),
                                 ),
@@ -1474,7 +1540,7 @@ impl FlyoutView {
                             )
                             .child(
                                 div()
-                                    .flex_1()
+                                    .h(px(94.0))
                                     .w_full()
                                     .rounded(px(6.0))
                                     .bg(rgb(0x141418))
@@ -1483,14 +1549,18 @@ impl FlyoutView {
                                     .justify_center()
                                     .overflow_hidden()
                                     .child(if let Some(t) = thumb {
-                                        div()
-                                            .size_full()
-                                            .child(img(t).size_full().rounded(px(6.0)))
+                                        img(t)
+                                            .h(px(94.0))
+                                            .w_full()
+                                            .object_fit(ObjectFit::Contain)
+                                            .rounded(px(6.0))
+                                            .into_any_element()
                                     } else {
                                         div()
                                             .text_xs()
                                             .text_color(rgb(0x52525b))
                                             .child("Prévia")
+                                            .into_any_element()
                                     }),
                             )
                     })),

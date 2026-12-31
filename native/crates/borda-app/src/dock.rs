@@ -387,10 +387,11 @@ impl DockView {
                 (monitor.width as f64 / scale, 48.0)
             }
         } else if is_vertical {
-            let h = (item_count * 44.0 + 172.0).min((monitor.height as f64 / scale) - 24.0);
+            let h = (item_count * 44.0 + 152.0).min((monitor.height as f64 / scale) - 24.0);
             (54.0, h)
         } else {
-            let w = (item_count * 44.0 + 200.0).min((monitor.width as f64 / scale) - 24.0);
+            // Exact tight fit: 20px outer pad + N*44px icons + 10px gap + ~152px utility cluster
+            let w = (item_count * 44.0 + 178.0).min((monitor.width as f64 / scale) - 24.0);
             (w, 52.0)
         };
 
@@ -512,8 +513,8 @@ impl DockView {
                             app_name: g.name.clone(),
                             windows: g.windows.clone(),
                         };
-                        let _ = dock.flyout_window.update(cx, |flyout, _w, cx| {
-                            flyout.open_window_preview(ctx, cx);
+                        let _ = dock.flyout_window.update(cx, |flyout, window, cx| {
+                            flyout.open_window_preview(ctx, window, cx);
                         });
                     } else {
                         let _ = dock.flyout_window.update(cx, |flyout, _w, cx| {
@@ -644,11 +645,11 @@ impl Render for DockView {
                                 // 120fps cosine wave scale based on icon slot center
                                 let slot_center = 10.0 + (idx as f32) * 44.0 + 20.0;
                                 let scale = if is_dragged {
-                                    1.22
+                                    1.16
                                 } else {
                                     wave_scale(slot_center, hover_axis, mag)
                                 };
-                                let icon_px = (25.0 * scale).clamp(24.0, 34.0);
+                                let icon_px = (24.0 * scale).clamp(24.0, 30.0);
 
                                 let g_click = g.clone();
                                 let g_ctx = AppMenuContext {
@@ -765,61 +766,118 @@ impl Render for DockView {
                                     )
                             })),
                     )
-                    // Compact Utility Cluster
+                    // Compact Utility Cluster (crisp geometric icons -> zero broken Windows glyphs!)
                     .child(
                         div()
                             .flex()
                             .when(is_vertical, |d| d.flex_col())
                             .items_center()
                             .gap(px(4.0))
+                            // Launcher 2x2 grid icon
                             .child(
                                 div()
                                     .id("dock-btn-launcher")
-                                    .size(px(30.0))
+                                    .size(px(28.0))
                                     .rounded(px(9.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .hover(|s| s.bg(rgb(0x1f1f23)))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xd4d4d8))
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.toggle_palette(PaletteMode::Launcher, cx);
                                     }))
-                                    .child("⌘"),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.5))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(2.5))
+                                                    .child(div().size(px(4.5)).rounded(px(1.5)).bg(rgb(0xd4d4d8)))
+                                                    .child(div().size(px(4.5)).rounded(px(1.5)).bg(rgb(0xd4d4d8))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(2.5))
+                                                    .child(div().size(px(4.5)).rounded(px(1.5)).bg(rgb(0xd4d4d8)))
+                                                    .child(div().size(px(4.5)).rounded(px(1.5)).bg(rgb(0x71717a))),
+                                            ),
+                                    ),
                             )
+                            // Clipboard geometric card icon
                             .child(
                                 div()
                                     .id("dock-btn-clipboard")
-                                    .size(px(30.0))
+                                    .size(px(28.0))
                                     .rounded(px(9.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .hover(|s| s.bg(rgb(0x1f1f23)))
-                                    .text_xs()
-                                    .text_color(rgb(0xa1a1aa))
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.toggle_palette(PaletteMode::Clipboard, cx);
                                     }))
-                                    .child("⧉"),
+                                    .child(
+                                        div()
+                                            .w(px(11.0))
+                                            .h(px(13.0))
+                                            .rounded(px(2.5))
+                                            .border_1()
+                                            .border_color(rgb(0xa1a1aa))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(2.0))
+                                            .child(div().w(px(5.0)).h(px(1.5)).rounded(px(1.0)).bg(rgb(0xd4d4d8)))
+                                            .child(div().w(px(5.0)).h(px(1.5)).rounded(px(1.0)).bg(rgb(0x71717a))),
+                                    ),
                             )
+                            // Control Center geometric toggle-sliders icon
                             .child(
                                 div()
                                     .id("dock-btn-cc")
-                                    .size(px(30.0))
+                                    .size(px(28.0))
                                     .rounded(px(9.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .hover(|s| s.bg(rgb(0x1f1f23)))
-                                    .text_xs()
-                                    .text_color(rgb(0xa1a1aa))
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.open_flyout(FlyoutMode::ControlCenter, false, cx);
                                     }))
-                                    .child("⚙"),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .w(px(13.0))
+                                                    .h(px(4.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(rgb(0x3f3f46))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .px(px(1.0))
+                                                    .child(div().size(px(3.0)).rounded(px(99.0)).bg(rgb(0xf4f4f5))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(13.0))
+                                                    .h(px(4.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(rgb(0x3f3f46))
+                                                    .flex()
+                                                    .items_center()
+                                                    .px(px(1.0))
+                                                    .child(div().size(px(3.0)).rounded(px(99.0)).bg(rgb(0xa1a1aa))),
+                                            ),
+                                    ),
                             )
                             .child(
                                 div()
