@@ -252,12 +252,8 @@ impl FlyoutView {
         let (w, h) = flyout_dimensions(&self.mode, false, false, false);
         let (px_x, px_y, px_w, px_h) = self.compute_anchored_rect(w, h, true);
         cx.notify();
-        // Paint WindowPreview into DirectX backbuffer BEFORE showing -> zero stale Calendar/CC flash!
-        window.on_next_frame(move |_window, _cx| {
-            if !is_palette_visible() {
-                show_flyout_hwnd_noactivate(px_x, px_y, px_w, px_h);
-            }
-        });
+        window.refresh();
+        show_flyout_hwnd_noactivate(px_x, px_y, px_w, px_h);
 
         // Capture real DWM thumbnails asynchronously on background thread
         cx.spawn(async move |this, cx| {
@@ -390,15 +386,11 @@ impl FlyoutView {
         let (w, h) = flyout_dimensions(&self.mode, has_media, has_brightness, has_tray);
 
         let (px_x, px_y, px_w, px_h) = self.compute_anchored_rect(w, h, at_cursor);
-        let focus = self.focus_handle.clone();
         cx.notify();
-
-        // Render the fresh mode frame BEFORE ShowWindow -> zero stale ControlCenter/Calendar flash!
-        window.on_next_frame(move |window, cx| {
-            show_flyout_hwnd_at(px_x, px_y, px_w, px_h);
-            window.activate_window();
-            window.focus(&focus, cx);
-        });
+        window.refresh();
+        show_flyout_hwnd_at(px_x, px_y, px_w, px_h);
+        window.activate_window();
+        window.focus(&self.focus_handle, cx);
 
         match mode {
             FlyoutMode::ControlCenter => self.refresh_control_center_async(cx),

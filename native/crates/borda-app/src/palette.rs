@@ -461,7 +461,6 @@ impl PaletteView {
             self.dismiss(true, cx);
             return;
         }
-        let was_visible = is_palette_visible();
         self.mode = mode;
         self.query.clear();
         self.selected_idx = 0;
@@ -476,21 +475,11 @@ impl PaletteView {
         }
 
         let (px_x, px_y, px_w, px_h) = self.compute_target_rect();
-        let focus = self.focus_handle.clone();
         cx.notify();
-
-        if was_visible {
-            show_palette_hwnd_at(px_x, px_y, px_w, px_h);
-            window.activate_window();
-            window.focus(&focus, cx);
-        } else {
-            // Paint the fresh mode frame BEFORE ShowWindow so stale backbuffers NEVER flash!
-            window.on_next_frame(move |window, cx| {
-                show_palette_hwnd_at(px_x, px_y, px_w, px_h);
-                window.activate_window();
-                window.focus(&focus, cx);
-            });
-        }
+        window.refresh();
+        show_palette_hwnd_at(px_x, px_y, px_w, px_h);
+        window.activate_window();
+        window.focus(&self.focus_handle, cx);
     }
 
     pub fn dismiss(&mut self, restore_prev: bool, cx: &mut Context<Self>) {
