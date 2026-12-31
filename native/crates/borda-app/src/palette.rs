@@ -1,21 +1,24 @@
 use crate::calc::eval_math;
 use crate::win_bridge::{
-    configure_palette_hwnd, hide_palette_hwnd, hwnd_from_window, is_palette_visible,
-    show_palette_hwnd,
+    configure_palette_hwnd, dock_hwnd_val, get_dock_window_rect, hide_palette_hwnd,
+    hwnd_from_window, is_palette_visible, show_palette_hwnd_at,
 };
 use base64::Engine as _;
+use borda_core::config::{BarMode, BordaConfig, Edge};
 use borda_core::win::clipboard::{self, ClipboardItem};
 use borda_core::win::launcher::{self, LauncherApp};
+use borda_core::win::system;
+use borda_core::win::taskbar;
 use borda_core::win::windows::{self as win_mgr, WindowInfo};
 use gpui::{
-    App, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, img,
-    prelude::FluentBuilder as _, px, rgb, rgba,
+    Animation, AnimationExt as _, App, ClickEvent, Context, FocusHandle, Focusable, FontWeight,
+    Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    ease_out_quint, img, prelude::FluentBuilder as _, px, rgb, rgba,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_VISIBLE_ROWS: usize = 6;
 
@@ -25,11 +28,121 @@ pub enum PaletteMode {
     Clipboard,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteCommandId {
+    OpenSettings,
+    ToggleBarMode,
+    TogglePalettePosition,
+    OpenControlCenter,
+    OpenCalendar,
+    OpenClipboard,
+    ClearClipboard,
+    TaskManager,
+    WindowsSettings,
+    PowerLock,
+    PowerSleep,
+    PowerRestart,
+    PowerShutdown,
+}
+
+struct BuiltinCommand {
+    id: PaletteCommandId,
+    title: &'static str,
+    keywords: &'static str,
+    badge: &'static str,
+}
+
+const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
+    BuiltinCommand {
+        id: PaletteCommandId::OpenSettings,
+        title: "Configurações do Borda",
+        keywords: "configuracoes settings preferencias opcoes borda",
+        badge: "Borda",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::ToggleBarMode,
+        title: "Alternar estilo da Dock (Pill / Docked)",
+        keywords: "modo pill docked barra dock estilo alternar",
+        badge: "Borda",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::TogglePalettePosition,
+        title: "Alternar posição da Palette (Flutuante / Ancorada)",
+        keywords: "palette flutuante ancorada welded floating modo posicao",
+        badge: "Borda",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::OpenControlCenter,
+        title: "Abrir Control Center",
+        keywords: "control center som volume wifi bluetooth brilho midia",
+        badge: "Borda",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::OpenCalendar,
+        title: "Abrir Calendário e Notificações",
+        keywords: "calendario data relogio notificacoes",
+        badge: "Borda",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::OpenClipboard,
+        title: "Histórico do Clipboard",
+        keywords: "clipboard transferencia copiar colar historico",
+        badge: "Borda",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::ClearClipboard,
+        title: "Limpar Histórico do Clipboard",
+        keywords: "limpar apagar clipboard clear historico",
+        badge: "Borda",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::TaskManager,
+        title: "Gerenciador de Tarefas",
+        keywords: "task manager gerenciador tarefas processos cpu ram",
+        badge: "Sistema",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::WindowsSettings,
+        title: "Configurações do Windows",
+        keywords: "windows settings painel sistema",
+        badge: "Sistema",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::PowerLock,
+        title: "Bloquear tela",
+        keywords: "bloquear lock tela senha",
+        badge: "Energia",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::PowerSleep,
+        title: "Suspender computador",
+        keywords: "suspender sleep dormir hibernar",
+        badge: "Energia",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::PowerRestart,
+        title: "Reiniciar computador",
+        keywords: "reiniciar restart reboot",
+        badge: "Energia",
+    },
+    BuiltinCommand {
+        id: PaletteCommandId::PowerShutdown,
+        title: "Desligar computador",
+        keywords: "desligar shutdown power off",
+        badge: "Energia",
+    },
+];
+
 #[derive(Clone)]
 enum DisplayRow {
     Calc {
         expr: String,
         result: String,
+    },
+    Command {
+        id: PaletteCommandId,
+        title: &'static str,
+        badge: &'static str,
     },
     App {
         app: LauncherApp,
@@ -123,9 +236,11 @@ fn app_match_score(app: &LauncherApp, q_lower: &str) -> Option<i64> {
 }
 
 pub struct PaletteView {
+    cfg: BordaConfig,
     mode: PaletteMode,
     query: String,
     selected_idx: usize,
+    open_seq: usize,
     apps: Vec<LauncherApp>,
     open_windows: Vec<WindowInfo>,
     clipboard_items: Vec<ClipboardItem>,
@@ -133,18 +248,23 @@ pub struct PaletteView {
     icon_inflight: HashSet<String>,
     clip_thumb_cache: HashMap<String, Arc<Image>>,
     focus_handle: FocusHandle,
+    on_command: Arc<dyn Fn(PaletteCommandId, &mut App) + Send + Sync>,
     _activation_sub: Subscription,
 }
 
 impl PaletteView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        cfg: BordaConfig,
+        on_command: Arc<dyn Fn(PaletteCommandId, &mut App) + Send + Sync>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         if let Some(hwnd) = hwnd_from_window(window) {
             configure_palette_hwnd(hwnd);
         }
 
         let focus_handle = cx.focus_handle();
         let _activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            // Native WM_ACTIVATE dismiss: clicking outside hides immediately with zero polling!
             if !window.is_window_active() && is_palette_visible() {
                 this.query.clear();
                 this.selected_idx = 0;
@@ -154,9 +274,11 @@ impl PaletteView {
         });
 
         let mut this = Self {
+            cfg,
             mode: PaletteMode::Launcher,
             query: String::new(),
             selected_idx: 0,
+            open_seq: 0,
             apps: Vec::new(),
             open_windows: Vec::new(),
             clipboard_items: clipboard::get_clipboard_history(),
@@ -164,11 +286,21 @@ impl PaletteView {
             icon_inflight: HashSet::new(),
             clip_thumb_cache: HashMap::new(),
             focus_handle,
+            on_command,
             _activation_sub,
         };
         this.cache_clipboard_thumbs();
         this.refresh_apps_async(cx);
         this
+    }
+
+    pub fn set_config(&mut self, cfg: BordaConfig, cx: &mut Context<Self>) {
+        self.cfg = cfg;
+        if is_palette_visible() {
+            let (px_x, px_y, px_w, px_h) = self.compute_target_rect();
+            show_palette_hwnd_at(px_x, px_y, px_w, px_h);
+        }
+        cx.notify();
     }
 
     pub fn set_open_windows(&mut self, windows: Vec<WindowInfo>, cx: &mut Context<Self>) {
@@ -182,6 +314,64 @@ impl PaletteView {
         self.clipboard_items = items;
         self.cache_clipboard_thumbs();
         cx.notify();
+    }
+
+    fn compute_target_rect(&self) -> (i32, i32, i32, i32) {
+        let monitor = taskbar::get_primary_monitor_bounds(dock_hwnd_val());
+        let scale = monitor.scale_factor.max(0.5);
+        let anchored = self.cfg.launcher_mode == "welded";
+
+        let (logical_w, logical_h) = if anchored {
+            (580.0, 396.0)
+        } else {
+            (640.0, 412.0)
+        };
+        let phys_w = (logical_w * scale).round() as i32;
+        let phys_h = (logical_h * scale).round() as i32;
+
+        if !anchored {
+            let x = monitor.x + (monitor.width - phys_w) / 2;
+            let y = monitor.y + (monitor.height - phys_h) / 2 - (36.0 * scale).round() as i32;
+            return (x, y, phys_w, phys_h);
+        }
+
+        let gap = (10.0 * scale).round() as i32;
+        let pad = (14.0 * scale).round() as i32;
+        let dock_r = get_dock_window_rect().unwrap_or([
+            monitor.x + monitor.width / 2 - 220,
+            monitor.y + monitor.height - 64,
+            monitor.x + monitor.width / 2 + 220,
+            monitor.y + monitor.height - 10,
+        ]);
+
+        let (mut x, mut y) = match self.cfg.edge {
+            Edge::Bottom => (
+                monitor.x + (monitor.width - phys_w) / 2,
+                dock_r[1] - phys_h - gap,
+            ),
+            Edge::Top => (
+                monitor.x + (monitor.width - phys_w) / 2,
+                dock_r[3] + gap,
+            ),
+            Edge::Left => (
+                dock_r[2] + gap,
+                monitor.y + (monitor.height - phys_h) / 2,
+            ),
+            Edge::Right => (
+                dock_r[0] - phys_w - gap,
+                monitor.y + (monitor.height - phys_h) / 2,
+            ),
+        };
+
+        x = x.clamp(
+            monitor.x + pad,
+            (monitor.x + monitor.width - phys_w - pad).max(monitor.x + pad),
+        );
+        y = y.clamp(
+            monitor.y + pad,
+            (monitor.y + monitor.height - phys_h - pad).max(monitor.y + pad),
+        );
+        (x, y, phys_w, phys_h)
     }
 
     fn cache_clipboard_thumbs(&mut self) {
@@ -271,6 +461,7 @@ impl PaletteView {
         self.mode = mode;
         self.query.clear();
         self.selected_idx = 0;
+        self.open_seq = self.open_seq.wrapping_add(1);
 
         match mode {
             PaletteMode::Launcher => self.refresh_apps_async(cx),
@@ -280,7 +471,8 @@ impl PaletteView {
             }
         }
 
-        show_palette_hwnd();
+        let (px_x, px_y, px_w, px_h) = self.compute_target_rect();
+        show_palette_hwnd_at(px_x, px_y, px_w, px_h);
         window.activate_window();
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -304,6 +496,20 @@ impl PaletteView {
                         result,
                     });
                 }
+
+                // Built-in commands match when user types at least 2 chars
+                if q.len() >= 2 {
+                    for cmd in BUILTIN_COMMANDS {
+                        if cmd.title.to_lowercase().contains(&q) || cmd.keywords.contains(&q) {
+                            rows.push(DisplayRow::Command {
+                                id: cmd.id,
+                                title: cmd.title,
+                                badge: cmd.badge,
+                            });
+                        }
+                    }
+                }
+
                 let mut scored: Vec<(i64, &LauncherApp)> = self
                     .apps
                     .iter()
@@ -347,6 +553,49 @@ impl PaletteView {
                 let _ = clipboard::copy_text_to_clipboard(&result);
                 self.dismiss(true, cx);
             }
+            DisplayRow::Command { id, .. } => match id {
+                PaletteCommandId::OpenClipboard => {
+                    self.mode = PaletteMode::Clipboard;
+                    self.query.clear();
+                    self.selected_idx = 0;
+                    self.clipboard_items = clipboard::get_clipboard_history();
+                    self.cache_clipboard_thumbs();
+                    cx.notify();
+                }
+                PaletteCommandId::ClearClipboard => {
+                    self.clipboard_items = clipboard::clear_clipboard_history();
+                    self.dismiss(true, cx);
+                }
+                PaletteCommandId::TaskManager => {
+                    self.dismiss(false, cx);
+                    system::open_task_manager();
+                }
+                PaletteCommandId::WindowsSettings => {
+                    self.dismiss(false, cx);
+                    system::open_ms_settings("ms-settings:");
+                }
+                PaletteCommandId::PowerLock => {
+                    self.dismiss(false, cx);
+                    let _ = system::power_action("lock");
+                }
+                PaletteCommandId::PowerSleep => {
+                    self.dismiss(false, cx);
+                    let _ = system::power_action("sleep");
+                }
+                PaletteCommandId::PowerRestart => {
+                    self.dismiss(false, cx);
+                    let _ = system::power_action("restart");
+                }
+                PaletteCommandId::PowerShutdown => {
+                    self.dismiss(false, cx);
+                    let _ = system::power_action("shutdown");
+                }
+                other => {
+                    self.dismiss(false, cx);
+                    let cb = self.on_command.clone();
+                    cb(other, cx);
+                }
+            },
             DisplayRow::App { app, open_hwnd } => {
                 self.dismiss(false, cx);
                 let id = app.id.clone();
@@ -478,7 +727,6 @@ impl Render for PaletteView {
         let total = rows.len();
         let selected_idx = self.selected_idx.min(total.saturating_sub(1));
 
-        // Windowed slice around selected_idx so items NEVER overflow or clip through the rounded card!
         let start = if total <= MAX_VISIBLE_ROWS {
             0
         } else if selected_idx + 1 > MAX_VISIBLE_ROWS {
@@ -495,19 +743,26 @@ impl Render for PaletteView {
             .collect();
 
         let placeholder = match self.mode {
-            PaletteMode::Launcher => "Buscar apps ou calcular (ex: 1280 / 16)...",
+            PaletteMode::Launcher => "Buscar apps, comandos ou calcular (ex: 1280 / 16)...",
             PaletteMode::Clipboard => "Filtrar histórico do clipboard...",
         };
         let mode_badge = match self.mode {
             PaletteMode::Launcher => "PALETTE",
             PaletteMode::Clipboard => "CLIPBOARD",
         };
+        let pos_badge = if self.cfg.launcher_mode == "welded" {
+            "⚓"
+        } else {
+            "◇"
+        };
         let footer_hint = match self.mode {
             PaletteMode::Launcher => "↑↓ navegar  •  Enter abrir  •  Tab clipboard  •  Esc fechar",
             PaletteMode::Clipboard => "Enter colar  •  Ctrl+P fixar  •  Del apagar  •  Tab apps",
         };
 
-        // Pure transparent outer root (matches DockView) -> zero dark corner triangles!
+        let _ = BarMode::Pill;
+        let open_seq = self.open_seq;
+
         div()
             .size_full()
             .bg(rgba(0x00000000))
@@ -526,7 +781,7 @@ impl Render for PaletteView {
                     .border_color(rgb(0x27272a))
                     .rounded(px(18.0))
                     .text_color(rgb(0xf4f4f5))
-                    // Inset search bar (never touches outer rounded corners!)
+                    // Search bar
                     .child(
                         div()
                             .flex()
@@ -560,25 +815,46 @@ impl Render for PaletteView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .when(self.mode == PaletteMode::Clipboard && !self.clipboard_items.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .id("btn-clear-clip")
-                                                .px(px(8.0))
-                                                .py(px(3.0))
-                                                .rounded(px(6.0))
-                                                .bg(rgb(0x18181b))
-                                                .hover(|s| s.bg(rgb(0x3f1d24)))
-                                                .text_xs()
-                                                .text_color(rgb(0xa1a1aa))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    this.clipboard_items = clipboard::clear_clipboard_history();
-                                                    this.selected_idx = 0;
-                                                    cx.notify();
-                                                }))
-                                                .child("Limpar"),
-                                        )
-                                    })
+                                    .when(
+                                        self.mode == PaletteMode::Clipboard
+                                            && !self.clipboard_items.is_empty(),
+                                        |d| {
+                                            d.child(
+                                                div()
+                                                    .id("btn-clear-clip")
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgb(0x18181b))
+                                                    .hover(|s| s.bg(rgb(0x3f1d24)))
+                                                    .text_xs()
+                                                    .text_color(rgb(0xa1a1aa))
+                                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                        this.clipboard_items =
+                                                            clipboard::clear_clipboard_history();
+                                                        this.selected_idx = 0;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Limpar"),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-pos-mode")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(0x18181b))
+                                            .hover(|s| s.bg(rgb(0x27272a)))
+                                            .text_xs()
+                                            .text_color(rgb(0xa1a1aa))
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                let cb = this.on_command.clone();
+                                                cb(PaletteCommandId::TogglePalettePosition, cx);
+                                            }))
+                                            .child(pos_badge),
+                                    )
                                     .child(
                                         div()
                                             .id("btn-switch-mode")
@@ -592,7 +868,8 @@ impl Render for PaletteView {
                                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                                 this.mode = match this.mode {
                                                     PaletteMode::Launcher => {
-                                                        this.clipboard_items = clipboard::get_clipboard_history();
+                                                        this.clipboard_items =
+                                                            clipboard::get_clipboard_history();
                                                         this.cache_clipboard_thumbs();
                                                         PaletteMode::Clipboard
                                                     }
@@ -609,7 +886,7 @@ impl Render for PaletteView {
                                     ),
                             ),
                     )
-                    // Results viewport (fixed max 6 rows -> zero overflow)
+                    // Results viewport
                     .child(
                         div()
                             .flex_1()
@@ -622,7 +899,7 @@ impl Render for PaletteView {
                                         .text_sm()
                                         .text_color(rgb(0x52525b))
                                         .child(match self.mode {
-                                            PaletteMode::Launcher => "Nenhum aplicativo encontrado",
+                                            PaletteMode::Launcher => "Nenhum aplicativo ou comando",
                                             PaletteMode::Clipboard => "Histórico do clipboard vazio",
                                         }),
                                 )
@@ -645,7 +922,12 @@ impl Render for PaletteView {
                                             rgb(0x0d1117)
                                         })
                                         .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                            this.activate_row(row_for_click.clone(), false, false, cx);
+                                            this.activate_row(
+                                                row_for_click.clone(),
+                                                false,
+                                                false,
+                                                cx,
+                                            );
                                         }))
                                         .child(
                                             div()
@@ -688,6 +970,67 @@ impl Render for PaletteView {
                                                         .child("Copiar"),
                                                 ),
                                         ),
+                                    DisplayRow::Command { title, badge, .. } => div()
+                                        .id(("cmd-row", idx))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(11.0))
+                                        .bg(if is_selected {
+                                            rgb(0x18181b)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .hover(|s| s.bg(rgb(0x141417)))
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.activate_row(
+                                                row_for_click.clone(),
+                                                false,
+                                                false,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(11.0))
+                                                .child(
+                                                    div()
+                                                        .size(px(26.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(rgb(0x1f1f24))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x38bdf8))
+                                                        .child("⚡"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(if is_selected {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(rgb(0xf4f4f5))
+                                                        .child(title),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(0x27272a))
+                                                .text_xs()
+                                                .text_color(rgb(0xa1a1aa))
+                                                .child(badge),
+                                        ),
                                     DisplayRow::App { app, open_hwnd } => {
                                         let is_open = open_hwnd.is_some();
                                         let icon = self.icon_cache.get(&app.exe_path).cloned();
@@ -712,10 +1055,17 @@ impl Render for PaletteView {
                                                 rgba(0x00000000)
                                             })
                                             .hover(|s| s.bg(rgb(0x141417)))
-                                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
-                                                let m = ev.modifiers();
-                                                this.activate_row(row_for_click.clone(), m.shift, m.control, cx);
-                                            }))
+                                            .on_click(cx.listener(
+                                                move |this, ev: &ClickEvent, _w, cx| {
+                                                    let m = ev.modifiers();
+                                                    this.activate_row(
+                                                        row_for_click.clone(),
+                                                        m.shift,
+                                                        m.control,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
                                             .child(
                                                 div()
                                                     .flex()
@@ -754,7 +1104,7 @@ impl Render for PaletteView {
                                                                 FontWeight::NORMAL
                                                             })
                                                             .text_color(rgb(0xf4f4f5))
-                                                            .child(truncate_one_line(&app.name, 48)),
+                                                            .child(truncate_one_line(&app.name, 44)),
                                                     ),
                                             )
                                             .child(
@@ -799,7 +1149,7 @@ impl Render for PaletteView {
                                     DisplayRow::Clip(item) => {
                                         let thumb = self.clip_thumb_cache.get(&item.id).cloned();
                                         let rel = format_relative_time(item.timestamp_ms);
-                                        let title = truncate_one_line(&item.preview, 54);
+                                        let title = truncate_one_line(&item.preview, 50);
                                         let pin_id = item.id.clone();
                                         let pinned = item.pinned;
                                         div()
@@ -817,7 +1167,12 @@ impl Render for PaletteView {
                                             })
                                             .hover(|s| s.bg(rgb(0x141417)))
                                             .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                this.activate_row(row_for_click.clone(), false, false, cx);
+                                                this.activate_row(
+                                                    row_for_click.clone(),
+                                                    false,
+                                                    false,
+                                                    cx,
+                                                );
                                             }))
                                             .child(
                                                 div()
@@ -889,7 +1244,7 @@ impl Render for PaletteView {
                                 }
                             })),
                     )
-                    // Subtle footer row (no extra background box touching outer rounded corners)
+                    // Footer
                     .child(
                         div()
                             .flex()
@@ -905,6 +1260,11 @@ impl Render for PaletteView {
                             } else {
                                 "Borda Native".to_string()
                             }),
+                    )
+                    .with_animation(
+                        ("palette-open-anim", open_seq),
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        |el, delta| el.opacity(0.25 + 0.75 * delta).mt(px((1.0 - delta) * 8.0)),
                     ),
             )
     }

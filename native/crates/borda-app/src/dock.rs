@@ -1,20 +1,20 @@
-use crate::flyout::{AppMenuContext, FlyoutMode, FlyoutView};
+use crate::flyout::{AppMenuContext, FlyoutMode, FlyoutView, WindowPreviewContext};
 use crate::palette::{PaletteMode, PaletteView};
 use crate::shell::restore_native_shell;
 use crate::win_bridge::{
-    configure_dock_hwnd, current_local_time_hm, dock_hwnd_val, hwnd_from_window,
-    position_dock_hwnd_physical,
+    configure_dock_hwnd, current_local_time_hm, dock_hwnd_val, get_cursor_pos_px,
+    get_dock_window_rect, get_flyout_window_rect, hwnd_from_window, position_dock_hwnd_physical,
 };
 use base64::Engine as _;
-use borda_core::config::{BarMode, BordaConfig, Edge};
+use borda_core::config::{self, BarMode, BordaConfig, Edge};
 use borda_core::win::icons;
 use borda_core::win::launcher;
 use borda_core::win::taskbar;
 use borda_core::win::windows::{self as win_mgr, WindowInfo, WindowSnapshot};
 use gpui::{
-    ClickEvent, Context, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    MouseButton, MouseUpEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, WindowHandle, div, img,
+    App, ClickEvent, Context, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowHandle, div, img,
     prelude::FluentBuilder as _, px, rgb, rgba, size,
 };
 use std::collections::{HashMap, HashSet};
@@ -32,6 +32,13 @@ pub struct DockAppGroup {
     pub windows: Vec<WindowInfo>,
     pub is_active: bool,
     pub is_flashing: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DragReorderState {
+    current_idx: usize,
+    start_axis: f32,
+    active: bool,
 }
 
 fn decode_png_data_url(data_url: &str) -> Option<Arc<Image>> {
@@ -58,7 +65,6 @@ fn build_dock_groups(cfg: &BordaConfig, snapshot: &WindowSnapshot) -> Vec<DockAp
     let mut groups: Vec<DockAppGroup> = Vec::new();
     let mut claimed_hwnds: HashSet<u64> = HashSet::new();
 
-    // 1. Pinned apps in exact configured order
     for pin in &cfg.pinned_apps {
         let pin_id = normalize_key(&pin.id);
         let pin_exe = normalize_key(&pin.exe_path);
@@ -101,7 +107,6 @@ fn build_dock_groups(cfg: &BordaConfig, snapshot: &WindowSnapshot) -> Vec<DockAp
         });
     }
 
-    // 2. Unpinned running windows grouped by app_id
     let mut unpinned_idx: HashMap<String, usize> = HashMap::new();
     for w in &snapshot.windows {
         if claimed_hwnds.contains(&w.hwnd) {
@@ -148,6 +153,23 @@ fn build_dock_groups(cfg: &BordaConfig, snapshot: &WindowSnapshot) -> Vec<DockAp
     groups
 }
 
+/// Smooth cosine bell wave for 120fps GPU dock icon magnification
+fn wave_scale(icon_center_px: f32, mouse_axis_px: Option<f32>, mag_strength: f32) -> f32 {
+    let Some(mx) = mouse_axis_px else {
+        return 1.0;
+    };
+    if mag_strength <= 0.01 {
+        return 1.0;
+    }
+    let radius = 92.0_f32;
+    let dist = (icon_center_px - mx).abs();
+    if dist >= radius {
+        return 1.0;
+    }
+    let t = 0.5 * (1.0 + (std::f32::consts::PI * dist / radius).cos());
+    1.0 + mag_strength.clamp(0.0, 1.0) * 0.38 * t
+}
+
 pub struct DockView {
     cfg: BordaConfig,
     clock: SharedString,
@@ -157,8 +179,13 @@ pub struct DockView {
     icon_inflight: HashSet<String>,
     last_focused_by_app: HashMap<String, u64>,
     last_layout_size: (i32, i32),
+    hover_axis: Option<f32>,
+    hover_seq: u64,
+    drag_state: Option<DragReorderState>,
+    suppress_next_click: bool,
     palette_window: WindowHandle<PaletteView>,
     flyout_window: WindowHandle<FlyoutView>,
+    on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
 }
 
 impl DockView {
@@ -166,6 +193,7 @@ impl DockView {
         cfg: BordaConfig,
         palette_window: WindowHandle<PaletteView>,
         flyout_window: WindowHandle<FlyoutView>,
+        on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -173,14 +201,44 @@ impl DockView {
             configure_dock_hwnd(hwnd);
         }
 
-        let clock_24h = cfg.clock_24h;
+        // 1s clock + cursor-outside check for wave reset & hover window preview dismiss
         cx.spawn(async move |this, cx| {
+            let mut ticks: u32 = 0;
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let now = SharedString::from(current_local_time_hm(clock_24h));
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                ticks = ticks.wrapping_add(1);
+
+                let cursor = get_cursor_pos_px();
+                let dock_r = get_dock_window_rect();
+                let flyout_r = get_flyout_window_rect();
+                let in_rect = |r: [i32; 4], pad: i32| {
+                    cursor.is_some_and(|(x, y)| {
+                        x >= r[0] - pad && x <= r[2] + pad && y >= r[1] - pad && y <= r[3] + pad
+                    })
+                };
+                let inside_dock = dock_r.is_some_and(|r| in_rect(r, 8));
+                let inside_flyout = flyout_r.is_some_and(|r| in_rect(r, 12));
+
                 let keep_going = this.update(cx, |dock, cx| {
-                    if dock.clock != now {
-                        dock.clock = now;
+                    let mut changed = false;
+                    if ticks % 8 == 0 {
+                        let now = SharedString::from(current_local_time_hm(dock.cfg.clock_24h));
+                        if dock.clock != now {
+                            dock.clock = now;
+                            changed = true;
+                        }
+                    }
+                    if !inside_dock && dock.hover_axis.is_some() && dock.drag_state.is_none() {
+                        dock.hover_axis = None;
+                        dock.hover_seq = dock.hover_seq.wrapping_add(1);
+                        changed = true;
+                    }
+                    if !inside_dock && !inside_flyout {
+                        let _ = dock.flyout_window.update(cx, |flyout, _w, cx| {
+                            flyout.dismiss_preview_if_open(cx);
+                        });
+                    }
+                    if changed {
                         cx.notify();
                     }
                 });
@@ -208,8 +266,13 @@ impl DockView {
             icon_inflight: HashSet::new(),
             last_focused_by_app: HashMap::new(),
             last_layout_size: (0, 0),
+            hover_axis: None,
+            hover_seq: 0,
+            drag_state: None,
+            suppress_next_click: false,
             palette_window,
             flyout_window,
+            on_config_changed,
         };
         this.sync_icons_and_bounds(window, cx);
         this
@@ -217,6 +280,7 @@ impl DockView {
 
     pub fn set_config(&mut self, next: BordaConfig, window: &mut Window, cx: &mut Context<Self>) {
         self.cfg = next;
+        self.clock = SharedString::from(current_local_time_hm(self.cfg.clock_24h));
         self.last_layout_size = (0, 0);
         self.groups = build_dock_groups(&self.cfg, &self.last_snapshot);
         self.sync_icons_and_bounds(window, cx);
@@ -251,7 +315,6 @@ impl DockView {
     }
 
     fn sync_icons_and_bounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 1. Decode inline data URLs & kick off async extraction for missing icons
         let mut to_fetch: Vec<(String, String)> = Vec::new();
         for g in &self.groups {
             let cache_key = normalize_key(&g.id);
@@ -301,7 +364,6 @@ impl DockView {
             .detach();
         }
 
-        // 2. Resize & re-center DockWindow tightly to match current app count (zero wasted canvas!)
         self.apply_dock_geometry(window);
     }
 
@@ -325,11 +387,11 @@ impl DockView {
                 (monitor.width as f64 / scale, 48.0)
             }
         } else if is_vertical {
-            let h = (item_count * 44.0 + 168.0).min((monitor.height as f64 / scale) - 24.0);
+            let h = (item_count * 44.0 + 172.0).min((monitor.height as f64 / scale) - 24.0);
             (54.0, h)
         } else {
-            let w = (item_count * 44.0 + 196.0).min((monitor.width as f64 / scale) - 24.0);
-            (w, 50.0)
+            let w = (item_count * 44.0 + 200.0).min((monitor.width as f64 / scale) - 24.0);
+            (w, 52.0)
         };
 
         let phys_w = (logical_w * scale).round() as i32;
@@ -399,7 +461,6 @@ impl DockView {
             return;
         }
 
-        // Multiple windows: focus last-used window, or cycle to next if already active!
         let key = normalize_key(&group.id);
         let active_idx = group.windows.iter().position(|w| w.is_active);
         let target_hwnd = if let Some(idx) = active_idx {
@@ -432,6 +493,85 @@ impl DockView {
             flyout.open_mode(mode, at_cursor, window, cx);
         });
     }
+
+    fn schedule_hover_preview(&mut self, group_idx: usize, cx: &mut Context<Self>) {
+        self.hover_seq = self.hover_seq.wrapping_add(1);
+        let seq = self.hover_seq;
+        let delay = self.cfg.hover_preview_delay_ms.clamp(160, 800) as u64;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay))
+                .await;
+            let _ = this.update(cx, |dock, cx| {
+                if dock.hover_seq != seq || dock.drag_state.is_some() {
+                    return;
+                }
+                if let Some(g) = dock.groups.get(group_idx) {
+                    if !g.windows.is_empty() {
+                        let ctx = WindowPreviewContext {
+                            app_name: g.name.clone(),
+                            windows: g.windows.clone(),
+                        };
+                        let _ = dock.flyout_window.update(cx, |flyout, _w, cx| {
+                            flyout.open_window_preview(ctx, cx);
+                        });
+                    } else {
+                        let _ = dock.flyout_window.update(cx, |flyout, _w, cx| {
+                            flyout.dismiss_preview_if_open(cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_dock_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let is_vertical = matches!(self.cfg.edge, Edge::Left | Edge::Right);
+        let axis: f32 = if is_vertical {
+            ev.position.y.into()
+        } else {
+            ev.position.x.into()
+        };
+        self.hover_axis = Some(axis);
+
+        // Live drag-and-drop reorder of pinned apps!
+        if let Some(mut drag) = self.drag_state {
+            if !drag.active && (axis - drag.start_axis).abs() > 6.0 {
+                drag.active = true;
+                self.suppress_next_click = true;
+                let _ = self.flyout_window.update(cx, |flyout, _w, cx| {
+                    flyout.dismiss_preview_if_open(cx);
+                });
+            }
+            if drag.active {
+                let pinned_count = self.cfg.pinned_apps.len();
+                if pinned_count > 1 {
+                    let slot = ((axis - 12.0) / 44.0).floor().max(0.0) as usize;
+                    let target = slot.min(pinned_count - 1);
+                    if target != drag.current_idx && drag.current_idx < pinned_count {
+                        let item = self.cfg.pinned_apps.remove(drag.current_idx);
+                        self.cfg.pinned_apps.insert(target, item);
+                        drag.current_idx = target;
+                        self.groups = build_dock_groups(&self.cfg, &self.last_snapshot);
+                    }
+                }
+            }
+            self.drag_state = Some(drag);
+        }
+
+        cx.notify();
+    }
+
+    fn finish_drag_reorder(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.drag_state.take() {
+            if drag.active {
+                let _ = config::save_config(&self.cfg);
+                (self.on_config_changed)(self.cfg.clone(), cx);
+            }
+            cx.notify();
+        }
+    }
 }
 
 impl Render for DockView {
@@ -443,12 +583,21 @@ impl Render for DockView {
         } else {
             (self.cfg.corner_radius as f32).clamp(10.0, 24.0)
         };
-
+        let mag = self.cfg.magnification;
+        let hover_axis = self.hover_axis;
+        let dragging_idx = self.drag_state.filter(|d| d.active).map(|d| d.current_idx);
         let groups = self.groups.clone();
 
         div()
             .size_full()
             .bg(rgba(0x00000000))
+            .on_mouse_move(cx.listener(Self::on_dock_mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                    this.finish_drag_reorder(cx);
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
@@ -489,6 +638,18 @@ impl Render for DockView {
                                 let is_running = !g.windows.is_empty();
                                 let is_active = g.is_active;
                                 let is_flashing = g.is_flashing;
+                                let is_pinned = g.is_pinned;
+                                let is_dragged = dragging_idx == Some(idx);
+
+                                // 120fps cosine wave scale based on icon slot center
+                                let slot_center = 10.0 + (idx as f32) * 44.0 + 20.0;
+                                let scale = if is_dragged {
+                                    1.22
+                                } else {
+                                    wave_scale(slot_center, hover_axis, mag)
+                                };
+                                let icon_px = (25.0 * scale).clamp(24.0, 34.0);
+
                                 let g_click = g.clone();
                                 let g_ctx = AppMenuContext {
                                     id: g.id.clone(),
@@ -508,12 +669,36 @@ impl Render for DockView {
                                     .items_center()
                                     .justify_center()
                                     .gap(px(2.0))
-                                    .bg(if is_active {
+                                    .bg(if is_dragged {
+                                        rgb(0x27272a)
+                                    } else if is_active {
                                         rgb(0x18181b)
                                     } else {
                                         rgba(0x00000000)
                                     })
                                     .hover(|s| s.bg(rgb(0x222226)))
+                                    .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
+                                        if *hovered {
+                                            this.schedule_hover_preview(idx, cx);
+                                        }
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _w, _cx| {
+                                            if is_pinned {
+                                                let axis: f32 = if is_vertical {
+                                                    ev.position.y.into()
+                                                } else {
+                                                    ev.position.x.into()
+                                                };
+                                                this.drag_state = Some(DragReorderState {
+                                                    current_idx: idx,
+                                                    start_axis: axis,
+                                                    active: false,
+                                                });
+                                            }
+                                        }),
+                                    )
                                     .on_mouse_up(
                                         MouseButton::Right,
                                         cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
@@ -525,20 +710,28 @@ impl Render for DockView {
                                             );
                                         }),
                                     )
-                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _w, _cx| {
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                                        this.finish_drag_reorder(cx);
+                                        if this.suppress_next_click {
+                                            this.suppress_next_click = false;
+                                            return;
+                                        }
+                                        let _ = this.flyout_window.update(cx, |f, _w, cx| {
+                                            f.dismiss_preview_if_open(cx);
+                                        });
                                         let m = ev.modifiers();
                                         this.activate_group(&g_click, m.shift, m.control);
                                     }))
                                     .child(if let Some(ic) = icon {
                                         div()
-                                            .size(px(26.0))
+                                            .size(px(icon_px))
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(img(ic).size(px(25.0)).rounded(px(5.0)))
+                                            .child(img(ic).size(px(icon_px)).rounded(px(6.0)))
                                     } else {
                                         div()
-                                            .size(px(26.0))
+                                            .size(px(icon_px))
                                             .rounded(px(7.0))
                                             .bg(rgb(0x27272a))
                                             .flex()
@@ -549,7 +742,6 @@ impl Render for DockView {
                                             .text_color(rgb(0xe4e4e7))
                                             .child(initial)
                                     })
-                                    // Running / Active / Flashing Indicator Pill
                                     .child(
                                         div()
                                             .h(px(3.0))
@@ -573,7 +765,7 @@ impl Render for DockView {
                                     )
                             })),
                     )
-                    // Compact Utility Cluster (Palette, Clipboard, Clock, Quit)
+                    // Compact Utility Cluster
                     .child(
                         div()
                             .flex()

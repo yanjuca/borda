@@ -5,6 +5,8 @@ use crate::win_bridge::{
 use borda_core::config::{BarMode, BordaConfig, Edge};
 use borda_core::events::{CoreEvent, EventSender};
 use borda_core::win::{hotkeys, shell_hook, systray, taskbar, windows as win_mgr};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::BOOL;
@@ -73,7 +75,7 @@ pub fn restore_native_shell() {
     taskbar::restore_original_work_area();
 }
 
-pub fn start_shell_watcher(cfg: BordaConfig, events: EventSender) {
+pub fn start_shell_watcher(shared_cfg: Arc<Mutex<BordaConfig>>, events: EventSender) {
     shell_hook::start_shell_event_hooks();
 
     std::thread::spawn(move || {
@@ -91,6 +93,7 @@ pub fn start_shell_watcher(cfg: BordaConfig, events: EventSender) {
             if dock_hwnd == 0 {
                 continue;
             }
+            let cfg = shared_cfg.lock().clone();
             let monitor = taskbar::get_primary_monitor_bounds(dock_hwnd);
 
             // 1. Event-driven window enumeration (instant on WinEventHook dirty, 1.2s heartbeat)

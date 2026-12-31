@@ -163,7 +163,7 @@ pub fn configure_palette_hwnd(hwnd_val: isize) {
 }
 
 /// Non-blocking foreground activation (ZERO AttachThreadInput -> never freezes on hung apps!).
-pub fn show_palette_hwnd() {
+pub fn show_palette_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
     let hwnd_val = PALETTE_HWND.load(Ordering::SeqCst);
     if hwnd_val == 0 {
         return;
@@ -183,11 +183,11 @@ pub fn show_palette_hwnd() {
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+            phys_x,
+            phys_y,
+            phys_w.max(1),
+            phys_h.max(1),
+            SWP_FRAMECHANGED,
         );
 
         if !SetForegroundWindow(hwnd).as_bool() {
@@ -296,6 +296,44 @@ pub fn show_flyout_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
             }];
             let _ = SendInput(&unlock, std::mem::size_of::<INPUT>() as i32);
             let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+pub fn show_flyout_hwnd_noactivate(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
+    let hwnd_val = FLYOUT_HWND.load(Ordering::SeqCst);
+    if hwnd_val == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+        FLYOUT_VISIBLE.store(true, Ordering::SeqCst);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        disable_dwm_frame(hwnd);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            phys_x,
+            phys_y,
+            phys_w.max(1),
+            phys_h.max(1),
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub fn get_flyout_window_rect() -> Option<[i32; 4]> {
+    let hwnd_val = FLYOUT_HWND.load(Ordering::SeqCst);
+    if hwnd_val == 0 {
+        return None;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_ok() {
+            Some([r.left, r.top, r.right, r.bottom])
+        } else {
+            None
         }
     }
 }

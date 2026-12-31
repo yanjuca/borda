@@ -2,6 +2,7 @@ use crate::shell::{apply_native_shell, restore_native_shell};
 use crate::win_bridge::{
     configure_flyout_hwnd, dock_hwnd_val, get_cursor_pos_px, get_dock_window_rect,
     hide_flyout_hwnd, hwnd_from_window, is_flyout_visible, show_flyout_hwnd_at,
+    show_flyout_hwnd_noactivate,
 };
 use base64::Engine as _;
 use borda_core::config::{self, BarMode, BordaConfig, Edge, PinnedApp};
@@ -12,15 +13,16 @@ use borda_core::win::notifications::{self, NotificationsState};
 use borda_core::win::system::{self, SystemOverview};
 use borda_core::win::systray::{self, TrayItem};
 use borda_core::win::taskbar;
-use borda_core::win::windows as win_mgr;
+use borda_core::win::windows::{self as win_mgr, WindowInfo};
 use gpui::{
-    App, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, img,
-    prelude::FluentBuilder as _, px, rgb, rgba,
+    Animation, AnimationExt as _, App, Context, FocusHandle, Focusable, FontWeight, Image,
+    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    ease_out_quint, img, prelude::FluentBuilder as _, px, rgb, rgba,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 #[derive(Debug, Clone)]
@@ -34,11 +36,18 @@ pub struct AppMenuContext {
 }
 
 #[derive(Debug, Clone)]
+pub struct WindowPreviewContext {
+    pub app_name: String,
+    pub windows: Vec<WindowInfo>,
+}
+
+#[derive(Debug, Clone)]
 pub enum FlyoutMode {
     ControlCenter,
     Calendar,
     AppMenu(AppMenuContext),
     BarMenu,
+    WindowPreview(WindowPreviewContext),
 }
 
 fn decode_png_data_url(data_url: &str) -> Option<Arc<Image>> {
@@ -132,13 +141,18 @@ fn flyout_dimensions(mode: &FlyoutMode, has_media: bool, has_brightness: bool, h
             let rows = 3 + if ctx.hwnds.is_empty() { 0 } else { 1 };
             (236.0, (rows as f32) * 36.0 + 42.0)
         }
-        FlyoutMode::BarMenu => (236.0, 178.0),
+        FlyoutMode::BarMenu => (236.0, 214.0),
+        FlyoutMode::WindowPreview(ctx) => {
+            let count = ctx.windows.len().clamp(1, 3) as f32;
+            (count * 188.0 + 24.0, 162.0)
+        }
     }
 }
 
 pub struct FlyoutView {
     cfg: BordaConfig,
     mode: FlyoutMode,
+    open_seq: usize,
     audio: Option<AudioState>,
     media: Option<MediaState>,
     network: Option<NetworkState>,
@@ -146,9 +160,11 @@ pub struct FlyoutView {
     notifications: NotificationsState,
     tray_items: Vec<TrayItem>,
     tray_icons: HashMap<String, Arc<Image>>,
+    preview_thumbs: HashMap<u64, Arc<Image>>,
     media_thumb: Option<Arc<Image>>,
     focus_handle: FocusHandle,
     on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
+    on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
     _activation_sub: Subscription,
 }
 
@@ -156,6 +172,7 @@ impl FlyoutView {
     pub fn new(
         cfg: BordaConfig,
         on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
+        on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -164,8 +181,12 @@ impl FlyoutView {
         }
 
         let focus_handle = cx.focus_handle();
-        let _activation_sub = cx.observe_window_activation(window, |_this, window, cx| {
-            if !window.is_window_active() && is_flyout_visible() {
+        let _activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            // WindowPreview is non-activating (dismissed on cursor leave, not WM_ACTIVATE)
+            if !window.is_window_active()
+                && is_flyout_visible()
+                && !matches!(this.mode, FlyoutMode::WindowPreview(_))
+            {
                 hide_flyout_hwnd();
                 cx.notify();
             }
@@ -174,6 +195,7 @@ impl FlyoutView {
         Self {
             cfg,
             mode: FlyoutMode::ControlCenter,
+            open_seq: 0,
             audio: None,
             media: None,
             network: None,
@@ -184,11 +206,72 @@ impl FlyoutView {
             },
             tray_items: Vec::new(),
             tray_icons: HashMap::new(),
+            preview_thumbs: HashMap::new(),
             media_thumb: None,
             focus_handle,
             on_config_changed,
+            on_open_settings,
             _activation_sub,
         }
+    }
+
+    pub fn is_showing_preview(&self) -> bool {
+        is_flyout_visible() && matches!(self.mode, FlyoutMode::WindowPreview(_))
+    }
+
+    pub fn is_showing_interactive_flyout(&self) -> bool {
+        is_flyout_visible() && !matches!(self.mode, FlyoutMode::WindowPreview(_))
+    }
+
+    pub fn dismiss_preview_if_open(&mut self, cx: &mut Context<Self>) {
+        if self.is_showing_preview() {
+            hide_flyout_hwnd();
+            cx.notify();
+        }
+    }
+
+    pub fn open_window_preview(&mut self, ctx: WindowPreviewContext, cx: &mut Context<Self>) {
+        if self.is_showing_interactive_flyout() || ctx.windows.is_empty() {
+            return;
+        }
+        let hwnds: Vec<u64> = ctx.windows.iter().take(3).map(|w| w.hwnd).collect();
+        self.mode = FlyoutMode::WindowPreview(ctx);
+        self.open_seq = self.open_seq.wrapping_add(1);
+
+        let (w, h) = flyout_dimensions(&self.mode, false, false, false);
+        let (px_x, px_y, px_w, px_h) = self.compute_anchored_rect(w, h, true);
+        show_flyout_hwnd_noactivate(px_x, px_y, px_w, px_h);
+        cx.notify();
+
+        // Capture real DWM thumbnails asynchronously on background thread
+        cx.spawn(async move |this, cx| {
+            let captured: Vec<(u64, Option<Arc<Image>>)> = cx
+                .background_executor()
+                .spawn(async move {
+                    hwnds
+                        .into_iter()
+                        .map(|h| {
+                            let img = win_mgr::capture_window_thumbnail(h)
+                                .and_then(|u| decode_png_data_url(&u));
+                            (h, img)
+                        })
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |flyout, cx| {
+                let mut changed = false;
+                for (h, img) in captured {
+                    if let Some(img) = img {
+                        flyout.preview_thumbs.insert(h, img);
+                        changed = true;
+                    }
+                }
+                if changed && flyout.is_showing_preview() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn set_config(&mut self, cfg: BordaConfig, cx: &mut Context<Self>) {
@@ -271,6 +354,7 @@ impl FlyoutView {
         }
 
         self.mode = mode.clone();
+        self.open_seq = self.open_seq.wrapping_add(1);
         let has_media = self.media.as_ref().is_some_and(|m| m.available);
         let has_brightness = self.overview.as_ref().is_some_and(|o| o.brightness.supported);
         let has_tray = !self.tray_items.is_empty();
@@ -287,7 +371,7 @@ impl FlyoutView {
         match mode {
             FlyoutMode::ControlCenter => self.refresh_control_center_async(cx),
             FlyoutMode::Calendar => self.refresh_notifications_async(cx),
-            FlyoutMode::AppMenu(_) | FlyoutMode::BarMenu => {}
+            FlyoutMode::AppMenu(_) | FlyoutMode::BarMenu | FlyoutMode::WindowPreview(_) => {}
         }
     }
 
@@ -1220,6 +1304,21 @@ impl FlyoutView {
             .gap(px(4.0))
             .child(
                 div()
+                    .id("bar-borda-settings")
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .hover(|s| s.bg(rgb(0x18181b)))
+                    .text_xs()
+                    .text_color(rgb(0xf4f4f5))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        hide_flyout_hwnd();
+                        (this.on_open_settings)(cx);
+                    }))
+                    .child("Configurações do Borda"),
+            )
+            .child(
+                div()
                     .id("bar-toggle-mode")
                     .px(px(10.0))
                     .py(px(7.0))
@@ -1290,6 +1389,113 @@ impl FlyoutView {
                     .child("Sair do Borda"),
             )
     }
+
+    fn render_window_preview(
+        &mut self,
+        ctx: WindowPreviewContext,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let wins: Vec<WindowInfo> = ctx.windows.into_iter().take(3).collect();
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .px(px(4.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xa1a1aa))
+                    .child(truncate_str(&ctx.app_name, 34)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .gap(px(8.0))
+                    .children(wins.into_iter().enumerate().map(|(i, w)| {
+                        let hwnd = w.hwnd;
+                        let thumb = self.preview_thumbs.get(&hwnd).cloned();
+                        let title = if w.title.is_empty() {
+                            w.app_name.clone()
+                        } else {
+                            w.title.clone()
+                        };
+                        div()
+                            .id(("win-prev", i))
+                            .flex_1()
+                            .h_full()
+                            .p(px(6.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(0x0c0c0f))
+                            .hover(|s| s.bg(rgb(0x16161b)))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                hide_flyout_hwnd();
+                                std::thread::spawn(move || {
+                                    win_mgr::focus_window(hwnd);
+                                });
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xe4e4e7))
+                                            .child(truncate_str(&title, 20)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("win-prev-close", i))
+                                            .size(px(18.0))
+                                            .rounded(px(5.0))
+                                            .hover(|s| s.bg(rgb(0x3f1d24)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .text_color(rgb(0xa1a1aa))
+                                            .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                                cx.stop_propagation();
+                                                win_mgr::close_window(hwnd);
+                                                hide_flyout_hwnd();
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .rounded(px(6.0))
+                                    .bg(rgb(0x141418))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .child(if let Some(t) = thumb {
+                                        div()
+                                            .size_full()
+                                            .child(img(t).size_full().rounded(px(6.0)))
+                                    } else {
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x52525b))
+                                            .child("Prévia")
+                                    }),
+                            )
+                    })),
+            )
+    }
 }
 
 impl Focusable for FlyoutView {
@@ -1301,6 +1507,7 @@ impl Focusable for FlyoutView {
 impl Render for FlyoutView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.mode.clone();
+        let open_seq = self.open_seq;
 
         div()
             .size_full()
@@ -1324,7 +1531,15 @@ impl Render for FlyoutView {
                         FlyoutMode::Calendar => self.render_calendar(cx).into_any_element(),
                         FlyoutMode::AppMenu(ctx) => self.render_app_menu(ctx, cx).into_any_element(),
                         FlyoutMode::BarMenu => self.render_bar_menu(cx).into_any_element(),
-                    }),
+                        FlyoutMode::WindowPreview(ctx) => {
+                            self.render_window_preview(ctx, cx).into_any_element()
+                        }
+                    })
+                    .with_animation(
+                        ("flyout-open-anim", open_seq),
+                        Animation::new(Duration::from_millis(145)).with_easing(ease_out_quint()),
+                        |el, delta| el.opacity(0.2 + 0.8 * delta).mt(px((1.0 - delta) * 6.0)),
+                    ),
             )
     }
 }

@@ -4,20 +4,22 @@ mod calc;
 mod dock;
 mod flyout;
 mod palette;
+mod settings;
 mod shell;
 mod win_bridge;
 
-use borda_core::config::{BordaConfig, load_or_create_config};
+use borda_core::config::{self, BarMode, BordaConfig, load_or_create_config};
 use borda_core::events::{CoreEvent, create_event_bus};
 use borda_core::win::{clipboard, hotkeys, launcher, systray};
 use dock::DockView;
 use flyout::{FlyoutMode, FlyoutView};
 use gpui::{
-    App, AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, point, px, size,
+    App, AppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
-use palette::{PaletteMode, PaletteView};
+use palette::{PaletteCommandId, PaletteMode, PaletteView};
 use parking_lot::Mutex;
+use settings::SettingsView;
 use shell::{apply_native_shell, restore_native_shell, start_shell_watcher};
 use std::sync::Arc;
 use win_bridge::{
@@ -33,6 +35,7 @@ fn main() {
     }
 
     let cfg = load_or_create_config();
+    let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
     let (event_tx, event_rx) = create_event_bus();
 
     launcher::prewarm_index_async();
@@ -48,12 +51,167 @@ fn main() {
         cfg.clipboard_history_enabled,
     );
 
-    let cfg_for_app = cfg.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         cx.spawn(async move |cx| {
+            let dock_slot: Arc<Mutex<Option<WindowHandle<DockView>>>> = Arc::new(Mutex::new(None));
+            let palette_slot: Arc<Mutex<Option<WindowHandle<PaletteView>>>> =
+                Arc::new(Mutex::new(None));
+            let flyout_slot: Arc<Mutex<Option<WindowHandle<FlyoutView>>>> =
+                Arc::new(Mutex::new(None));
+            let settings_slot: Arc<Mutex<Option<WindowHandle<SettingsView>>>> =
+                Arc::new(Mutex::new(None));
+
+            // Unified reactive config fan-out: Dock, Palette, Flyout, Settings & Windows Shell!
+            let on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync> = {
+                let shared_cfg = Arc::clone(&shared_cfg);
+                let dock_slot = Arc::clone(&dock_slot);
+                let palette_slot = Arc::clone(&palette_slot);
+                let flyout_slot = Arc::clone(&flyout_slot);
+                let settings_slot = Arc::clone(&settings_slot);
+                Arc::new(move |next_cfg: BordaConfig, cx: &mut App| {
+                    let prev_shell_changed = {
+                        let mut guard = shared_cfg.lock();
+                        let changed = guard.mode != next_cfg.mode
+                            || guard.edge != next_cfg.edge
+                            || guard.hide_native_taskbar != next_cfg.hide_native_taskbar;
+                        *guard = next_cfg.clone();
+                        changed
+                    };
+                    if prev_shell_changed {
+                        apply_native_shell(&next_cfg, dock_hwnd_val());
+                    }
+                    if let Some(dock_win) = *dock_slot.lock() {
+                        let cfg_c = next_cfg.clone();
+                        let _ = dock_win.update(cx, |dock, window, cx| {
+                            dock.set_config(cfg_c, window, cx);
+                        });
+                    }
+                    if let Some(pal_win) = *palette_slot.lock() {
+                        let cfg_c = next_cfg.clone();
+                        let _ = pal_win.update(cx, |palette, _w, cx| {
+                            palette.set_config(cfg_c, cx);
+                        });
+                    }
+                    if let Some(fly_win) = *flyout_slot.lock() {
+                        let cfg_c = next_cfg.clone();
+                        let _ = fly_win.update(cx, |flyout, _w, cx| {
+                            flyout.set_config(cfg_c, cx);
+                        });
+                    }
+                    if let Some(set_win) = *settings_slot.lock() {
+                        let cfg_c = next_cfg.clone();
+                        if set_win
+                            .update(cx, |settings, _w, cx| {
+                                settings.set_config(cfg_c, cx);
+                            })
+                            .is_err()
+                        {
+                            *settings_slot.lock() = None;
+                        }
+                    }
+                })
+            };
+
+            // Dedicated native SettingsWindow launcher (single instance, focuses if already open)
+            let on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync> = {
+                let shared_cfg = Arc::clone(&shared_cfg);
+                let settings_slot = Arc::clone(&settings_slot);
+                let on_cfg = Arc::clone(&on_config_changed);
+                Arc::new(move |cx: &mut App| {
+                    if let Some(existing) = *settings_slot.lock() {
+                        if existing
+                            .update(cx, |_v, window, _cx| {
+                                window.activate_window();
+                            })
+                            .is_ok()
+                        {
+                            return;
+                        }
+                        *settings_slot.lock() = None;
+                    }
+
+                    let cfg_now = shared_cfg.lock().clone();
+                    let on_cfg_c = Arc::clone(&on_cfg);
+                    let settings_slot_c = Arc::clone(&settings_slot);
+                    let bounds = Bounds::centered(None, size(px(760.0), px(520.0)), cx);
+
+                    cx.spawn(async move |cx| {
+                        if let Ok(win) = cx
+                            .open_window(
+                                WindowOptions {
+                                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                                    titlebar: Some(TitlebarOptions {
+                                        title: Some("Configurações — Borda Native".into()),
+                                        ..Default::default()
+                                    }),
+                                    focus: true,
+                                    show: true,
+                                    kind: WindowKind::Normal,
+                                    is_resizable: true,
+                                    ..Default::default()
+                                },
+                                move |_w, cx| cx.new(|_cx| SettingsView::new(cfg_now, on_cfg_c)),
+                            )
+                            .await
+                        {
+                            *settings_slot_c.lock() = Some(win);
+                        }
+                    })
+                    .detach();
+                })
+            };
+
+            // Built-in Command Palette command router
+            let on_palette_command: Arc<dyn Fn(PaletteCommandId, &mut App) + Send + Sync> = {
+                let shared_cfg = Arc::clone(&shared_cfg);
+                let flyout_slot = Arc::clone(&flyout_slot);
+                let on_cfg = Arc::clone(&on_config_changed);
+                let on_set = Arc::clone(&on_open_settings);
+                Arc::new(move |cmd: PaletteCommandId, cx: &mut App| match cmd {
+                    PaletteCommandId::OpenSettings => on_set(cx),
+                    PaletteCommandId::ToggleBarMode => {
+                        let mut next = shared_cfg.lock().clone();
+                        next.mode = if next.mode == BarMode::Docked {
+                            BarMode::Pill
+                        } else {
+                            BarMode::Docked
+                        };
+                        let _ = config::save_config(&next);
+                        on_cfg(next, cx);
+                    }
+                    PaletteCommandId::TogglePalettePosition => {
+                        let mut next = shared_cfg.lock().clone();
+                        next.launcher_mode = if next.launcher_mode == "welded" {
+                            "floating".to_string()
+                        } else {
+                            "welded".to_string()
+                        };
+                        let _ = config::save_config(&next);
+                        on_cfg(next, cx);
+                    }
+                    PaletteCommandId::OpenControlCenter => {
+                        if let Some(fly_win) = *flyout_slot.lock() {
+                            let _ = fly_win.update(cx, |flyout, window, cx| {
+                                flyout.open_mode(FlyoutMode::ControlCenter, false, window, cx);
+                            });
+                        }
+                    }
+                    PaletteCommandId::OpenCalendar => {
+                        if let Some(fly_win) = *flyout_slot.lock() {
+                            let _ = fly_win.update(cx, |flyout, window, cx| {
+                                flyout.open_mode(FlyoutMode::Calendar, false, window, cx);
+                            });
+                        }
+                    }
+                    _ => {}
+                })
+            };
+
             // 1) Pre-warmed, hidden, focusable Command Palette + Clipboard window
+            let cfg_init = shared_cfg.lock().clone();
             let palette_bounds =
-                cx.update(|cx| Bounds::centered(None, size(px(640.0), px(404.0)), cx));
+                cx.update(|cx| Bounds::centered(None, size(px(640.0), px(412.0)), cx));
+            let cfg_for_pal = cfg_init.clone();
             let palette_window = cx
                 .open_window(
                     WindowOptions {
@@ -68,28 +226,20 @@ fn main() {
                         window_background: WindowBackgroundAppearance::Transparent,
                         ..Default::default()
                     },
-                    |window, cx| cx.new(|cx| PaletteView::new(window, cx)),
+                    move |window, cx| {
+                        cx.new(|cx| PaletteView::new(cfg_for_pal, on_palette_command, window, cx))
+                    },
                 )
                 .await
                 .expect("failed to create PaletteWindow");
+            *palette_slot.lock() = Some(palette_window);
 
-            // Shared handle so FlyoutView config mutations (pin/unpin, Pill/Docked) update DockView live!
-            let dock_handle_slot: Arc<Mutex<Option<WindowHandle<DockView>>>> =
-                Arc::new(Mutex::new(None));
-            let dock_slot_for_cb = Arc::clone(&dock_handle_slot);
-            let on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync> =
-                Arc::new(move |next_cfg: BordaConfig, cx: &mut App| {
-                    if let Some(dock_win) = *dock_slot_for_cb.lock() {
-                        let _ = dock_win.update(cx, |dock, window, cx| {
-                            dock.set_config(next_cfg, window, cx);
-                        });
-                    }
-                });
-
-            // 2) Pre-warmed, hidden, focusable FlyoutWindow (Control Center, Calendar, Context Menus)
+            // 2) Pre-warmed, hidden, focusable FlyoutWindow (Control Center, Calendar, Context Menus, Previews)
             let flyout_bounds =
                 cx.update(|cx| Bounds::centered(None, size(px(372.0), px(360.0)), cx));
-            let cfg_for_flyout = cfg_for_app.clone();
+            let cfg_for_flyout = cfg_init.clone();
+            let on_cfg_fly = Arc::clone(&on_config_changed);
+            let on_set_fly = Arc::clone(&on_open_settings);
             let flyout_window = cx
                 .open_window(
                     WindowOptions {
@@ -105,11 +255,14 @@ fn main() {
                         ..Default::default()
                     },
                     move |window, cx| {
-                        cx.new(|cx| FlyoutView::new(cfg_for_flyout, on_config_changed, window, cx))
+                        cx.new(|cx| {
+                            FlyoutView::new(cfg_for_flyout, on_cfg_fly, on_set_fly, window, cx)
+                        })
                     },
                 )
                 .await
                 .expect("failed to create FlyoutWindow");
+            *flyout_slot.lock() = Some(flyout_window);
 
             // 3) Permanent WS_EX_NOACTIVATE transparent OLED Dock window
             let display_bounds = cx.update(|cx| {
@@ -120,11 +273,12 @@ fn main() {
                     })
             });
             let init_w = px(480.0);
-            let init_h = px(50.0);
+            let init_h = px(52.0);
             let dock_x = display_bounds.origin.x + (display_bounds.size.width - init_w) / 2.0;
             let dock_y = display_bounds.origin.y + display_bounds.size.height - init_h - px(10.0);
 
-            let cfg_for_dock = cfg_for_app.clone();
+            let cfg_for_dock = cfg_init.clone();
+            let on_cfg_dock = Arc::clone(&on_config_changed);
             let dock_window = cx
                 .open_window(
                     WindowOptions {
@@ -144,13 +298,20 @@ fn main() {
                     },
                     move |window, cx| {
                         cx.new(|cx| {
-                            DockView::new(cfg_for_dock, palette_window, flyout_window, window, cx)
+                            DockView::new(
+                                cfg_for_dock,
+                                palette_window,
+                                flyout_window,
+                                on_cfg_dock,
+                                window,
+                                cx,
+                            )
                         })
                     },
                 )
                 .await
                 .expect("failed to create DockWindow");
-            *dock_handle_slot.lock() = Some(dock_window);
+            *dock_slot.lock() = Some(dock_window);
 
             // Re-apply DWM/WS_POPUP/ACCENT_DISABLED after GPUI completes open_window setup
             cx.update(|cx| {
@@ -171,9 +332,9 @@ fn main() {
                 });
             });
 
-            // 4) Replace native Windows taskbar & start event-driven window/intellihide watcher
-            apply_native_shell(&cfg_for_app, dock_hwnd_val());
-            start_shell_watcher(cfg_for_app.clone(), event_tx);
+            // 4) Replace native Windows taskbar & start live event-driven window/intellihide watcher
+            apply_native_shell(&cfg_init, dock_hwnd_val());
+            start_shell_watcher(Arc::clone(&shared_cfg), event_tx);
 
             // 5) Reactive CoreEvent bus -> GPUI views (zero polling!)
             while let Ok(ev) = event_rx.recv().await {
