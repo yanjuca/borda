@@ -1,7 +1,8 @@
 use crate::calc::eval_math;
 use crate::win_bridge::{
     configure_palette_hwnd, dock_hwnd_val, get_dock_window_rect, hide_flyout_hwnd,
-    hide_palette_hwnd, hwnd_from_window, is_palette_visible, show_palette_hwnd_at,
+    hide_palette_hwnd, hwnd_from_window, is_palette_visible, move_resize_palette_hwnd,
+    reveal_palette_hwnd,
 };
 use base64::Engine as _;
 use borda_core::config::{BarMode, BordaConfig, Edge};
@@ -294,11 +295,18 @@ impl PaletteView {
         this
     }
 
-    pub fn set_config(&mut self, cfg: BordaConfig, cx: &mut Context<Self>) {
+    pub fn set_config(&mut self, cfg: BordaConfig, window: &mut Window, cx: &mut Context<Self>) {
         self.cfg = cfg;
         if is_palette_visible() {
-            let (px_x, px_y, px_w, px_h) = self.compute_target_rect();
-            show_palette_hwnd_at(px_x, px_y, px_w, px_h);
+            let (px_x, px_y, px_w, px_h) = self.compute_target_rect(window.scale_factor() as f64);
+            let win_handle = window.window_handle();
+            cx.spawn(async move |_this, cx| {
+                move_resize_palette_hwnd(px_x, px_y, px_w, px_h);
+                let _ = win_handle.update(cx, |_, window, _| {
+                    window.refresh();
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -316,9 +324,9 @@ impl PaletteView {
         cx.notify();
     }
 
-    fn compute_target_rect(&self) -> (i32, i32, i32, i32) {
+    fn compute_target_rect(&self, scale_factor: f64) -> (i32, i32, i32, i32) {
         let monitor = taskbar::get_primary_monitor_bounds(dock_hwnd_val());
-        let scale = monitor.scale_factor.max(0.5);
+        let scale = scale_factor.max(0.5);
         let anchored = self.cfg.launcher_mode == "welded";
 
         let (logical_w, logical_h) = if anchored {
@@ -474,12 +482,28 @@ impl PaletteView {
             }
         }
 
-        let (px_x, px_y, px_w, px_h) = self.compute_target_rect();
+        let (px_x, px_y, px_w, px_h) = self.compute_target_rect(window.scale_factor() as f64);
+        let win_handle = window.window_handle();
+        let focus = self.focus_handle.clone();
+        let seq = self.open_seq;
         cx.notify();
-        window.refresh();
-        show_palette_hwnd_at(px_x, px_y, px_w, px_h);
-        window.activate_window();
-        window.focus(&self.focus_handle, cx);
+
+        // Dispatch SetWindowPos OUTSIDE the active Window/App borrow so GPUI's WM_SIZE
+        // callback updates viewport_size and D3D11 swapchain cleanly!
+        cx.spawn(async move |this, cx| {
+            let still_current = this.update(cx, |p, _| p.open_seq == seq).unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            move_resize_palette_hwnd(px_x, px_y, px_w, px_h);
+            reveal_palette_hwnd();
+            let _ = win_handle.update(cx, |_, window, cx| {
+                window.refresh();
+                window.activate_window();
+                window.focus(&focus, cx);
+            });
+        })
+        .detach();
     }
 
     pub fn dismiss(&mut self, restore_prev: bool, cx: &mut Context<Self>) {

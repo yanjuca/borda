@@ -162,8 +162,28 @@ pub fn configure_palette_hwnd(hwnd_val: isize) {
     }
 }
 
+pub fn move_resize_palette_hwnd(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
+    let hwnd_val = PALETTE_HWND.load(Ordering::SeqCst);
+    if hwnd_val == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+        disable_dwm_frame(hwnd);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            phys_x,
+            phys_y,
+            phys_w.max(1),
+            phys_h.max(1),
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 /// Non-blocking foreground activation (ZERO AttachThreadInput -> never freezes on hung apps!).
-pub fn show_palette_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
+pub fn reveal_palette_hwnd() {
     let hwnd_val = PALETTE_HWND.load(Ordering::SeqCst);
     if hwnd_val == 0 {
         return;
@@ -178,16 +198,6 @@ pub fn show_palette_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) 
         let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
         PALETTE_VISIBLE.store(true, Ordering::SeqCst);
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        disable_dwm_frame(hwnd);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            phys_x,
-            phys_y,
-            phys_w.max(1),
-            phys_h.max(1),
-            SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         if !SetForegroundWindow(hwnd).as_bool() {
@@ -260,16 +270,13 @@ pub fn configure_flyout_hwnd(hwnd_val: isize) {
     }
 }
 
-pub fn show_flyout_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
+pub fn move_resize_flyout_hwnd(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
     let hwnd_val = FLYOUT_HWND.load(Ordering::SeqCst);
     if hwnd_val == 0 {
         return;
     }
     unsafe {
-        let _ = ReleaseCapture();
         let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
-        FLYOUT_VISIBLE.store(true, Ordering::SeqCst);
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
         disable_dwm_frame(hwnd);
         let _ = SetWindowPos(
             hwnd,
@@ -280,27 +287,10 @@ pub fn show_flyout_hwnd_at(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
             phys_h.max(1),
             SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
-        let _ = ShowWindow(hwnd, SW_SHOW);
-
-        if !SetForegroundWindow(hwnd).as_bool() {
-            let unlock = [INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_MENU,
-                        dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
-                        dwExtraInfo: BORDA_INJECT_TAG,
-                        ..Default::default()
-                    },
-                },
-            }];
-            let _ = SendInput(&unlock, std::mem::size_of::<INPUT>() as i32);
-            let _ = SetForegroundWindow(hwnd);
-        }
     }
 }
 
-pub fn show_flyout_hwnd_noactivate(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
+pub fn reveal_flyout_hwnd(activate: bool) {
     let hwnd_val = FLYOUT_HWND.load(Ordering::SeqCst);
     if hwnd_val == 0 {
         return;
@@ -308,17 +298,28 @@ pub fn show_flyout_hwnd_noactivate(phys_x: i32, phys_y: i32, phys_w: i32, phys_h
     unsafe {
         let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
         FLYOUT_VISIBLE.store(true, Ordering::SeqCst);
-        disable_dwm_frame(hwnd);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            phys_x,
-            phys_y,
-            phys_w.max(1),
-            phys_h.max(1),
-            SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if activate {
+            let _ = ReleaseCapture();
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            if !SetForegroundWindow(hwnd).as_bool() {
+                let unlock = [INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU,
+                            dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                            dwExtraInfo: BORDA_INJECT_TAG,
+                            ..Default::default()
+                        },
+                    },
+                }];
+                let _ = SendInput(&unlock, std::mem::size_of::<INPUT>() as i32);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
     }
 }
 

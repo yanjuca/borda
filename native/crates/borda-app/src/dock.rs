@@ -15,7 +15,7 @@ use gpui::{
     App, ClickEvent, Context, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowHandle, div, img,
-    prelude::FluentBuilder as _, px, rgb, rgba, size,
+    prelude::FluentBuilder as _, px, rgb, rgba,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -364,13 +364,13 @@ impl DockView {
             .detach();
         }
 
-        self.apply_dock_geometry(window);
+        self.apply_dock_geometry(window, cx);
     }
 
-    fn apply_dock_geometry(&mut self, window: &mut Window) {
+    fn apply_dock_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hwnd = dock_hwnd_val();
         let monitor = taskbar::get_primary_monitor_bounds(hwnd);
-        let scale = monitor.scale_factor.max(0.5);
+        let scale = (window.scale_factor() as f64).max(0.5);
         let is_vertical = matches!(self.cfg.edge, Edge::Left | Edge::Right);
         let is_docked = self.cfg.mode == BarMode::Docked;
         let margin = if is_docked {
@@ -422,8 +422,14 @@ impl DockView {
             ),
         };
 
-        window.resize(size(px(logical_w as f32), px(logical_h as f32)));
-        position_dock_hwnd_physical(phys_x, phys_y, phys_w, phys_h);
+        let win_handle = window.window_handle();
+        cx.spawn(async move |_this, cx| {
+            position_dock_hwnd_physical(phys_x, phys_y, phys_w, phys_h);
+            let _ = win_handle.update(cx, |_, window, _| {
+                window.refresh();
+            });
+        })
+        .detach();
     }
 
     pub fn activate_index(&mut self, index: usize) {

@@ -88,8 +88,8 @@ fn main() {
                     }
                     if let Some(pal_win) = *palette_slot.lock() {
                         let cfg_c = next_cfg.clone();
-                        let _ = pal_win.update(cx, |palette, _w, cx| {
-                            palette.set_config(cfg_c, cx);
+                        let _ = pal_win.update(cx, |palette, window, cx| {
+                            palette.set_config(cfg_c, window, cx);
                         });
                     }
                     if let Some(fly_win) = *flyout_slot.lock() {

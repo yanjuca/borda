@@ -2,7 +2,7 @@ use crate::shell::{apply_native_shell, restore_native_shell};
 use crate::win_bridge::{
     configure_flyout_hwnd, dock_hwnd_val, get_cursor_pos_px, get_dock_window_rect,
     hide_flyout_hwnd, hide_palette_hwnd, hwnd_from_window, is_flyout_visible, is_palette_visible,
-    show_flyout_hwnd_at, show_flyout_hwnd_noactivate,
+    move_resize_flyout_hwnd, reveal_flyout_hwnd,
 };
 use base64::Engine as _;
 use borda_core::config::{self, BarMode, BordaConfig, Edge, PinnedApp};
@@ -146,7 +146,7 @@ fn flyout_dimensions(mode: &FlyoutMode, has_media: bool, has_brightness: bool, h
         FlyoutMode::BarMenu => (236.0, 214.0),
         FlyoutMode::WindowPreview(ctx) => {
             let count = ctx.windows.len().clamp(1, 3) as f32;
-            (count * 192.0 + 28.0, 178.0)
+            (count * 224.0 + 32.0, 186.0)
         }
     }
 }
@@ -250,10 +250,29 @@ impl FlyoutView {
         let req_seq = self.refresh_seq;
 
         let (w, h) = flyout_dimensions(&self.mode, false, false, false);
-        let (px_x, px_y, px_w, px_h) = self.compute_anchored_rect(w, h, true);
+        let (px_x, px_y, px_w, px_h) =
+            self.compute_anchored_rect(w, h, true, window.scale_factor() as f64);
+        let win_handle = window.window_handle();
         cx.notify();
-        window.refresh();
-        show_flyout_hwnd_noactivate(px_x, px_y, px_w, px_h);
+
+        // Dispatch SetWindowPos OUTSIDE the active Window/App borrow so WM_SIZE is never
+        // dropped by GPUI re-entrancy!
+        cx.spawn(async move |this, cx| {
+            let should_show = this
+                .update(cx, |flyout, _| {
+                    flyout.refresh_seq == req_seq && !is_palette_visible()
+                })
+                .unwrap_or(false);
+            if !should_show {
+                return;
+            }
+            move_resize_flyout_hwnd(px_x, px_y, px_w, px_h);
+            let _ = win_handle.update(cx, |_, window, _| {
+                window.refresh();
+            });
+            reveal_flyout_hwnd(false);
+        })
+        .detach();
 
         // Capture real DWM thumbnails asynchronously on background thread
         cx.spawn(async move |this, cx| {
@@ -310,9 +329,15 @@ impl FlyoutView {
         }
     }
 
-    fn compute_anchored_rect(&self, w_logical: f32, h_logical: f32, at_cursor: bool) -> (i32, i32, i32, i32) {
+    fn compute_anchored_rect(
+        &self,
+        w_logical: f32,
+        h_logical: f32,
+        at_cursor: bool,
+        scale_factor: f64,
+    ) -> (i32, i32, i32, i32) {
         let monitor = taskbar::get_primary_monitor_bounds(dock_hwnd_val());
-        let scale = monitor.scale_factor.max(0.5);
+        let scale = scale_factor.max(0.5);
         let phys_w = (w_logical as f64 * scale).round() as i32;
         let phys_h = (h_logical as f64 * scale).round() as i32;
         let gap = (10.0 * scale).round() as i32;
@@ -385,23 +410,44 @@ impl FlyoutView {
         let has_tray = !self.tray_items.is_empty();
         let (w, h) = flyout_dimensions(&self.mode, has_media, has_brightness, has_tray);
 
-        let (px_x, px_y, px_w, px_h) = self.compute_anchored_rect(w, h, at_cursor);
+        let (px_x, px_y, px_w, px_h) =
+            self.compute_anchored_rect(w, h, at_cursor, window.scale_factor() as f64);
+        let win_handle = window.window_handle();
+        let focus = self.focus_handle.clone();
+        let req_seq = self.refresh_seq;
         cx.notify();
-        window.refresh();
-        show_flyout_hwnd_at(px_x, px_y, px_w, px_h);
-        window.activate_window();
-        window.focus(&self.focus_handle, cx);
+
+        // Dispatch SetWindowPos OUTSIDE the active Window/App borrow so GPUI's WM_SIZE
+        // callback updates viewport_size and D3D11 swapchain cleanly without clipping!
+        cx.spawn(async move |this, cx| {
+            let still_current = this
+                .update(cx, |flyout, _| flyout.refresh_seq == req_seq)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            move_resize_flyout_hwnd(px_x, px_y, px_w, px_h);
+            reveal_flyout_hwnd(true);
+            let _ = win_handle.update(cx, |_, window, cx| {
+                window.refresh();
+                window.activate_window();
+                window.focus(&focus, cx);
+            });
+        })
+        .detach();
 
         match mode {
-            FlyoutMode::ControlCenter => self.refresh_control_center_async(cx),
+            FlyoutMode::ControlCenter => self.refresh_control_center_async(window, cx),
             FlyoutMode::Calendar => self.refresh_notifications_async(cx),
             FlyoutMode::AppMenu(_) | FlyoutMode::BarMenu | FlyoutMode::WindowPreview(_) => {}
         }
     }
 
-    fn refresh_control_center_async(&mut self, cx: &mut Context<Self>) {
+    fn refresh_control_center_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let req_seq = self.refresh_seq;
+        let scale = window.scale_factor() as f64;
+        let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let (aud, med, net, ov, tray) = cx
                 .background_executor()
@@ -415,8 +461,8 @@ impl FlyoutView {
                 })
                 .await;
 
+            let mut next_rect: Option<(i32, i32, i32, i32)> = None;
             let _ = this.update(cx, |flyout, cx| {
-                // Ignore stale refreshes if flyout was closed or switched to another mode!
                 if flyout.refresh_seq != req_seq
                     || !matches!(flyout.mode, FlyoutMode::ControlCenter)
                     || !is_flyout_visible()
@@ -440,29 +486,43 @@ impl FlyoutView {
                     .is_some_and(|o| o.brightness.supported);
                 let has_tray = !flyout.tray_items.is_empty();
                 let (w, h) = flyout_dimensions(&flyout.mode, has_media, has_brightness, has_tray);
-                let (px_x, px_y, px_w, px_h) = flyout.compute_anchored_rect(w, h, false);
-                show_flyout_hwnd_at(px_x, px_y, px_w, px_h);
+                next_rect = Some(flyout.compute_anchored_rect(w, h, false, scale));
                 cx.notify();
             });
+            // Resize OUTSIDE this.update(...) so WM_SIZE is never dropped by re-entrancy!
+            if let Some((px_x, px_y, px_w, px_h)) = next_rect {
+                move_resize_flyout_hwnd(px_x, px_y, px_w, px_h);
+                let _ = win_handle.update(cx, |_, window, _| {
+                    window.refresh();
+                });
+            }
         })
         .detach();
     }
 
-    fn run_bg_and_refresh_cc(&mut self, work: impl FnOnce() + Send + 'static, cx: &mut Context<Self>) {
+    fn run_bg_and_refresh_cc(
+        &mut self,
+        work: impl FnOnce() + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let req_seq = self.refresh_seq;
+        let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             cx.background_executor().spawn(async move { work() }).await;
             cx.background_executor()
                 .timer(Duration::from_millis(80))
                 .await;
-            let _ = this.update(cx, |flyout, cx| {
-                if flyout.refresh_seq == req_seq
-                    && matches!(flyout.mode, FlyoutMode::ControlCenter)
-                    && is_flyout_visible()
-                {
-                    flyout.refresh_control_center_async(cx);
-                }
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |flyout, cx| {
+                    if flyout.refresh_seq == req_seq
+                        && matches!(flyout.mode, FlyoutMode::ControlCenter)
+                        && is_flyout_visible()
+                    {
+                        flyout.refresh_control_center_async(window, cx);
+                    }
+                });
             });
         })
         .detach();
@@ -587,10 +647,10 @@ impl FlyoutView {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                            .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.run_bg_and_refresh_cc(|| {
                                     let _ = system::toggle_radio("wifi");
-                                }, cx);
+                                }, window, cx);
                             }))
                             .child(
                                 div()
@@ -613,10 +673,10 @@ impl FlyoutView {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                            .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.run_bg_and_refresh_cc(|| {
                                     let _ = system::toggle_radio("bluetooth");
-                                }, cx);
+                                }, window, cx);
                             }))
                             .child(
                                 div()
@@ -681,7 +741,7 @@ impl FlyoutView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(0xd4d4d8))
                                     .hover(|s| s.text_color(rgb(0xffffff)))
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
                                         if devices.len() > 1 {
                                             let cur = devices
                                                 .iter()
@@ -690,7 +750,7 @@ impl FlyoutView {
                                             let next_id = devices[(cur + 1) % devices.len()].id.clone();
                                             this.run_bg_and_refresh_cc(move || {
                                                 let _ = audio::set_default_audio_device(&next_id);
-                                            }, cx);
+                                            }, window, cx);
                                         }
                                     }))
                                     .child(device_name),
@@ -709,10 +769,10 @@ impl FlyoutView {
                                             .bg(if muted { rgb(0x3f1d24) } else { rgb(0x18181b) })
                                             .text_xs()
                                             .text_color(if muted { rgb(0xfca5a5) } else { rgb(0xa1a1aa) })
-                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            .on_click(cx.listener(move |this, _ev, window, cx| {
                                                 this.run_bg_and_refresh_cc(move || {
                                                     let _ = audio::set_master_mute(!muted);
-                                                }, cx);
+                                                }, window, cx);
                                             }))
                                             .child(if muted { "Mudo" } else { "Som" }),
                                     )
@@ -864,10 +924,10 @@ impl FlyoutView {
                                         .items_center()
                                         .justify_center()
                                         .text_xs()
-                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
                                             this.run_bg_and_refresh_cc(|| {
                                                 let _ = media::media_command("previous");
-                                            }, cx);
+                                            }, window, cx);
                                         }))
                                         .child("⏮"),
                                 )
@@ -882,10 +942,10 @@ impl FlyoutView {
                                         .items_center()
                                         .justify_center()
                                         .text_xs()
-                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
                                             this.run_bg_and_refresh_cc(|| {
                                                 let _ = media::media_command("play_pause");
-                                            }, cx);
+                                            }, window, cx);
                                         }))
                                         .child(if m.is_playing { "⏸" } else { "▶" }),
                                 )
@@ -900,10 +960,10 @@ impl FlyoutView {
                                         .items_center()
                                         .justify_center()
                                         .text_xs()
-                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
                                             this.run_bg_and_refresh_cc(|| {
                                                 let _ = media::media_command("next");
-                                            }, cx);
+                                            }, window, cx);
                                         }))
                                         .child("⏭"),
                                 ),
@@ -1483,8 +1543,9 @@ impl FlyoutView {
                         div()
                             .id(("win-prev", i))
                             .flex_1()
+                            .min_w(px(0.0))
                             .h_full()
-                            .p(px(6.0))
+                            .p(px(7.0))
                             .rounded(px(10.0))
                             .bg(rgb(0x0c0c0f))
                             .hover(|s| s.bg(rgb(0x16161b)))
@@ -1506,9 +1567,12 @@ impl FlyoutView {
                                     .gap(px(4.0))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
                                             .text_xs()
                                             .text_color(rgb(0xe4e4e7))
-                                            .child(truncate_str(&title, 20)),
+                                            .child(truncate_str(&title, 22)),
                                     )
                                     .child(
                                         div()
