@@ -1,8 +1,9 @@
+use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, inverted_corner};
 use crate::shell::{apply_native_shell, restore_native_shell};
 use crate::win_bridge::{
     configure_flyout_hwnd, dock_hwnd_val, get_cursor_pos_px, get_dock_window_rect,
-    hide_flyout_hwnd, hide_palette_hwnd, hwnd_from_window, is_flyout_visible, is_palette_visible,
-    move_resize_flyout_hwnd, reveal_flyout_hwnd,
+    hide_flyout_hwnd, hide_palette_hwnd, hwnd_from_window, is_dock_visible, is_flyout_visible,
+    is_palette_visible, move_resize_flyout_hwnd, reveal_flyout_hwnd,
 };
 use base64::Engine as _;
 use borda_core::config::{self, BarMode, BordaConfig, Edge, PinnedApp};
@@ -153,10 +154,23 @@ fn flyout_dimensions(mode: &FlyoutMode, has_media: bool, has_brightness: bool, h
     }
 }
 
+const EAR_SIZE: f32 = 16.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeldStyle {
+    Floating,
+    WeldedEars,
+    WeldedFlush,
+}
+
 pub struct FlyoutView {
     cfg: BordaConfig,
     mode: FlyoutMode,
+    weld_style: WeldStyle,
+    target_panel_w: f32,
+    target_panel_h: f32,
     open_seq: usize,
+    closing: bool,
     refresh_seq: u64,
     audio: Option<AudioState>,
     media: Option<MediaState>,
@@ -170,6 +184,7 @@ pub struct FlyoutView {
     focus_handle: FocusHandle,
     on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
     on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
+    on_reset_dock_fusion: Arc<dyn Fn(&mut App) + Send + Sync>,
     _activation_sub: Subscription,
 }
 
@@ -178,6 +193,7 @@ impl FlyoutView {
         cfg: BordaConfig,
         on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
         on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
+        on_reset_dock_fusion: Arc<dyn Fn(&mut App) + Send + Sync>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -187,20 +203,23 @@ impl FlyoutView {
 
         let focus_handle = cx.focus_handle();
         let _activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            // WindowPreview is non-activating (dismissed on cursor leave, not WM_ACTIVATE)
             if !window.is_window_active()
                 && is_flyout_visible()
+                && !this.closing
                 && !matches!(this.mode, FlyoutMode::WindowPreview(_))
             {
-                hide_flyout_hwnd();
-                cx.notify();
+                this.dismiss_animated(cx);
             }
         });
 
         Self {
             cfg,
             mode: FlyoutMode::ControlCenter,
+            weld_style: WeldStyle::Floating,
+            target_panel_w: 376.0,
+            target_panel_h: 360.0,
             open_seq: 0,
+            closing: false,
             refresh_seq: 0,
             audio: None,
             media: None,
@@ -217,6 +236,7 @@ impl FlyoutView {
             focus_handle,
             on_config_changed,
             on_open_settings,
+            on_reset_dock_fusion,
             _activation_sub,
         }
     }
@@ -236,6 +256,95 @@ impl FlyoutView {
         }
     }
 
+    pub fn dismiss_animated(&mut self, cx: &mut Context<Self>) {
+        if !is_flyout_visible() || self.closing {
+            return;
+        }
+        let is_welded = !matches!(self.weld_style, WeldStyle::Floating);
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        if !is_welded {
+            hide_flyout_hwnd();
+            cx.notify();
+            return;
+        }
+        self.closing = true;
+        self.open_seq = self.open_seq.wrapping_add(1);
+        let close_seq = self.open_seq;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(185))
+                .await;
+            let _ = this.update(cx, |flyout, cx| {
+                if flyout.open_seq == close_seq && flyout.closing {
+                    flyout.closing = false;
+                    hide_flyout_hwnd();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn compute_weld_and_rect(
+        &self,
+        mode: &FlyoutMode,
+        panel_w: f32,
+        panel_h: f32,
+        at_cursor: bool,
+        scale_factor: f64,
+    ) -> (WeldStyle, i32, i32, i32, i32) {
+        let monitor = taskbar::get_primary_monitor_bounds(dock_hwnd_val());
+        let scale = scale_factor.max(0.5);
+        let can_weld = matches!(mode, FlyoutMode::ControlCenter | FlyoutMode::Calendar)
+            && is_dock_visible()
+            && matches!(self.cfg.edge, Edge::Bottom | Edge::Top);
+
+        let dock_r = get_dock_window_rect().unwrap_or([
+            monitor.x + monitor.width / 2 - 200,
+            monitor.y + monitor.height - 60,
+            monitor.x + monitor.width / 2 + 200,
+            monitor.y + monitor.height - 10,
+        ]);
+        let dock_logical_w = ((dock_r[2] - dock_r[0]) as f64 / scale) as f32;
+
+        if can_weld {
+            let use_ears = dock_logical_w >= panel_w + EAR_SIZE * 2.0 + 18.0;
+            let weld = if use_ears {
+                WeldStyle::WeldedEars
+            } else {
+                WeldStyle::WeldedFlush
+            };
+            let total_w = if use_ears {
+                panel_w + EAR_SIZE * 2.0
+            } else {
+                panel_w
+            };
+            let phys_w = (total_w as f64 * scale).round() as i32;
+            let phys_h = (panel_h as f64 * scale).round() as i32;
+            let overlap_px = (1.0 * scale).round().max(1.0) as i32;
+            let pad = (8.0 * scale).round() as i32;
+
+            // Center panel smoothly on the dock (exact Print 1 & Print 2 alignment!)
+            let dock_center_x = (dock_r[0] + dock_r[2]) / 2;
+            let mut x = dock_center_x - phys_w / 2;
+            x = x.clamp(
+                monitor.x + pad,
+                (monitor.x + monitor.width - phys_w - pad).max(monitor.x + pad),
+            );
+
+            let y = match self.cfg.edge {
+                Edge::Bottom => dock_r[1] - phys_h + overlap_px,
+                Edge::Top => dock_r[3] - overlap_px,
+                _ => dock_r[1] - phys_h + overlap_px,
+            };
+            return (weld, x, y, phys_w, phys_h);
+        }
+
+        let (x, y, pw, ph) = self.compute_anchored_rect(panel_w, panel_h, at_cursor, scale_factor);
+        (WeldStyle::Floating, x, y, pw, ph)
+    }
+
     pub fn open_window_preview(
         &mut self,
         ctx: WindowPreviewContext,
@@ -246,12 +355,16 @@ impl FlyoutView {
             return;
         }
         let hwnds: Vec<u64> = ctx.windows.iter().take(3).map(|w| w.hwnd).collect();
+        self.closing = false;
         self.mode = FlyoutMode::WindowPreview(ctx);
+        self.weld_style = WeldStyle::Floating;
         self.open_seq = self.open_seq.wrapping_add(1);
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let req_seq = self.refresh_seq;
 
         let (w, h) = flyout_dimensions(&self.mode, false, false, false);
+        self.target_panel_w = w;
+        self.target_panel_h = h;
         let (px_x, px_y, px_w, px_h) =
             self.compute_anchored_rect(w, h, true, window.scale_factor() as f64);
         let win_handle = window.window_handle();
@@ -385,25 +498,25 @@ impl FlyoutView {
     ) {
         // Strictly mutually exclusive with Command Palette / Clipboard!
         hide_palette_hwnd(false);
+        (self.on_reset_dock_fusion)(cx);
 
         let same_toggle = is_flyout_visible()
+            && !self.closing
             && matches!(
                 (&self.mode, &mode),
                 (FlyoutMode::ControlCenter, FlyoutMode::ControlCenter)
                     | (FlyoutMode::Calendar, FlyoutMode::Calendar)
             );
         if same_toggle {
-            self.refresh_seq = self.refresh_seq.wrapping_add(1);
-            hide_flyout_hwnd();
-            cx.notify();
+            self.dismiss_animated(cx);
             return;
         }
 
-        // Hide briefly if switching from another mode so stale previous pixels never flash!
         if is_flyout_visible() {
             hide_flyout_hwnd();
         }
 
+        self.closing = false;
         self.mode = mode.clone();
         self.open_seq = self.open_seq.wrapping_add(1);
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
@@ -411,9 +524,12 @@ impl FlyoutView {
         let has_brightness = self.overview.as_ref().is_some_and(|o| o.brightness.supported);
         let has_tray = !self.tray_items.is_empty();
         let (w, h) = flyout_dimensions(&self.mode, has_media, has_brightness, has_tray);
+        self.target_panel_w = w;
+        self.target_panel_h = h;
 
-        let (px_x, px_y, px_w, px_h) =
-            self.compute_anchored_rect(w, h, at_cursor, window.scale_factor() as f64);
+        let (weld, px_x, px_y, px_w, px_h) =
+            self.compute_weld_and_rect(&self.mode, w, h, at_cursor, window.scale_factor() as f64);
+        self.weld_style = weld;
         let win_handle = window.window_handle();
         let focus = self.focus_handle.clone();
         let target_open_seq = self.open_seq;
@@ -493,7 +609,12 @@ impl FlyoutView {
                     .is_some_and(|o| o.brightness.supported);
                 let has_tray = !flyout.tray_items.is_empty();
                 let (w, h) = flyout_dimensions(&flyout.mode, has_media, has_brightness, has_tray);
-                next_rect = Some(flyout.compute_anchored_rect(w, h, false, scale));
+                flyout.target_panel_w = w;
+                flyout.target_panel_h = h;
+                let (weld, x, y, pw, ph) =
+                    flyout.compute_weld_and_rect(&flyout.mode, w, h, false, scale);
+                flyout.weld_style = weld;
+                next_rect = Some((x, y, pw, ph));
                 cx.notify();
             });
             // Resize OUTSIDE this.update(...) so WM_SIZE is never dropped by re-entrancy!
@@ -558,8 +679,7 @@ impl FlyoutView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key.as_str() == "escape" {
-            hide_flyout_hwnd();
-            cx.notify();
+            self.dismiss_animated(cx);
         }
     }
 
@@ -1740,7 +1860,146 @@ impl Render for FlyoutView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.mode.clone();
         let open_seq = self.open_seq;
+        let closing = self.closing;
+        let weld = self.weld_style;
+        let edge = self.cfg.edge;
+        let panel_w = self.target_panel_w;
+        let panel_h = self.target_panel_h;
 
+        let body = match mode {
+            FlyoutMode::ControlCenter => self.render_control_center(cx).into_any_element(),
+            FlyoutMode::Calendar => self.render_calendar(cx).into_any_element(),
+            FlyoutMode::AppMenu(ctx) => self.render_app_menu(ctx, cx).into_any_element(),
+            FlyoutMode::TrayMenu(item) => self.render_tray_menu(item, cx).into_any_element(),
+            FlyoutMode::BarMenu => self.render_bar_menu(cx).into_any_element(),
+            FlyoutMode::WindowPreview(ctx) => self.render_window_preview(ctx, cx).into_any_element(),
+        };
+
+        let anim_duration = if closing {
+            Duration::from_millis(180)
+        } else {
+            Duration::from_millis(270)
+        };
+
+        // Welded Liquid Notch Mode (Prints 1 & 2): emerges seamlessly out of the Dock edge
+        // with GPU concave InvertedCorner fillets and zero seam line!
+        if !matches!(weld, WeldStyle::Floating) {
+            let is_top = edge == Edge::Top;
+            let show_ears = weld == WeldStyle::WeldedEars;
+            let left_q = if is_top {
+                CornerQuadrant::Tr
+            } else {
+                CornerQuadrant::Br
+            };
+            let right_q = if is_top {
+                CornerQuadrant::Tl
+            } else {
+                CornerQuadrant::Bl
+            };
+
+            let total_w = if show_ears {
+                panel_w + EAR_SIZE * 2.0
+            } else {
+                panel_w
+            };
+
+            return div()
+                .size_full()
+                .bg(rgba(0x00000000))
+                .flex()
+                .flex_col()
+                .when(!is_top, |d| d.justify_end())
+                .when(is_top, |d| d.justify_start())
+                .child(
+                    div()
+                        .id("flyout-liquid-shell")
+                        .track_focus(&self.focus_handle)
+                        .on_key_down(cx.listener(Self::on_key_down))
+                        .w_full()
+                        .flex()
+                        .when(!is_top, |d| d.items_end())
+                        .when(is_top, |d| d.items_start())
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .h_full()
+                                .child(body)
+                                .with_animation(
+                                    ("flyout-liquid-anim", open_seq),
+                                    Animation::new(anim_duration).with_easing(ease_out_quint()),
+                                    move |inner, delta| {
+                                        let p = if closing { 1.0 - delta } else { delta };
+                                        let cur_h = (panel_h * p).max(1.0);
+                                        let content_opacity = ((p - 0.12) / 0.88).clamp(0.0, 1.0);
+
+                                        div()
+                                            .relative()
+                                            .w(px(total_w))
+                                            .h(px(cur_h))
+                                            .flex()
+                                            .when(!is_top, |d| d.items_end())
+                                            .when(is_top, |d| d.items_start())
+                                            .justify_center()
+                                            // 1) Main OLED panel body (painted first)
+                                            .child(
+                                                div()
+                                                    .w(px(panel_w))
+                                                    .h(px(cur_h))
+                                                    .overflow_hidden()
+                                                    .bg(rgb(BG_OLED))
+                                                    .border_color(rgb(BORDER_OLED))
+                                                    .border_l_1()
+                                                    .border_r_1()
+                                                    .when(!is_top, |d| {
+                                                        d.border_t_1().rounded_t(px(18.0))
+                                                    })
+                                                    .when(is_top, |d| {
+                                                        d.border_b_1().rounded_b(px(18.0))
+                                                    })
+                                                    .text_color(rgb(0xf4f4f5))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .when(!is_top, |d| d.justify_start())
+                                                    .when(is_top, |d| d.justify_end())
+                                                    .child(
+                                                        div()
+                                                            .w(px(panel_w))
+                                                            .h(px(panel_h))
+                                                            .p(px(14.0))
+                                                            .opacity(content_opacity)
+                                                            .child(inner),
+                                                    ),
+                                            )
+                                            // 2) Concave InvertedCorner ears painted AFTER panel so their
+                                            //    +1px overlap cleanly erases the panel's vertical border
+                                            //    inside the fillet height (zero seam, zero border sticks!)
+                                            .when(show_ears, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(0.0))
+                                                        .when(!is_top, |e| e.bottom(px(0.0)))
+                                                        .when(is_top, |e| e.top(px(0.0)))
+                                                        .child(inverted_corner(left_q, EAR_SIZE, p)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .right(px(0.0))
+                                                        .when(!is_top, |e| e.bottom(px(0.0)))
+                                                        .when(is_top, |e| e.top(px(0.0)))
+                                                        .child(inverted_corner(right_q, EAR_SIZE, p)),
+                                                )
+                                            })
+                                    },
+                                ),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        // Floating cards (Context Menus & Window Previews)
         div()
             .size_full()
             .bg(rgba(0x00000000))
@@ -1753,26 +2012,18 @@ impl Render for FlyoutView {
                     .flex()
                     .flex_col()
                     .p(px(12.0))
-                    .bg(rgb(0x050507))
+                    .bg(rgb(BG_OLED))
                     .border_1()
-                    .border_color(rgb(0x27272a))
+                    .border_color(rgb(BORDER_OLED))
                     .rounded(px(16.0))
                     .text_color(rgb(0xf4f4f5))
-                    .child(match mode {
-                        FlyoutMode::ControlCenter => self.render_control_center(cx).into_any_element(),
-                        FlyoutMode::Calendar => self.render_calendar(cx).into_any_element(),
-                        FlyoutMode::AppMenu(ctx) => self.render_app_menu(ctx, cx).into_any_element(),
-                        FlyoutMode::TrayMenu(item) => self.render_tray_menu(item, cx).into_any_element(),
-                        FlyoutMode::BarMenu => self.render_bar_menu(cx).into_any_element(),
-                        FlyoutMode::WindowPreview(ctx) => {
-                            self.render_window_preview(ctx, cx).into_any_element()
-                        }
-                    })
+                    .child(body)
                     .with_animation(
                         ("flyout-open-anim", open_seq),
-                        Animation::new(Duration::from_millis(145)).with_easing(ease_out_quint()),
+                        Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
                         |el, delta| el.opacity(0.2 + 0.8 * delta).mt(px((1.0 - delta) * 6.0)),
                     ),
             )
+            .into_any_element()
     }
 }

@@ -28,6 +28,7 @@ static FLYOUT_HWND: AtomicIsize = AtomicIsize::new(0);
 static PREV_FOREGROUND_HWND: AtomicIsize = AtomicIsize::new(0);
 static PALETTE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static FLYOUT_VISIBLE: AtomicBool = AtomicBool::new(false);
+static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
 
 pub fn hwnd_from_window(window: &Window) -> Option<isize> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -356,6 +357,10 @@ pub fn dock_hwnd_val() -> isize {
 }
 
 pub fn keep_dock_topmost() {
+    // Never raise Dock above an open welded Flyout or Palette (preserves seamless 1px border weld!)
+    if is_flyout_visible() || is_palette_visible() {
+        return;
+    }
     let hwnd_val = DOCK_HWND.load(Ordering::SeqCst);
     if hwnd_val == 0 {
         return;
@@ -374,7 +379,12 @@ pub fn keep_dock_topmost() {
     }
 }
 
+pub fn is_dock_visible() -> bool {
+    DOCK_VISIBLE.load(Ordering::SeqCst)
+}
+
 pub fn set_dock_visible_hwnd(visible: bool) {
+    DOCK_VISIBLE.store(visible, Ordering::SeqCst);
     let hwnd_val = DOCK_HWND.load(Ordering::SeqCst);
     if hwnd_val == 0 {
         return;
@@ -401,6 +411,11 @@ pub fn position_dock_hwnd_physical(x: i32, y: i32, w: i32, h: i32) {
     if hwnd_val == 0 {
         return;
     }
+    let flags = if is_flyout_visible() || is_palette_visible() {
+        SWP_NOACTIVATE | SWP_NOZORDER
+    } else {
+        SWP_NOACTIVATE
+    };
     unsafe {
         let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
         let _ = SetWindowPos(
@@ -410,7 +425,7 @@ pub fn position_dock_hwnd_physical(x: i32, y: i32, w: i32, h: i32) {
             y,
             w.max(1),
             h.max(1),
-            SWP_NOACTIVATE,
+            flags,
         );
     }
 }

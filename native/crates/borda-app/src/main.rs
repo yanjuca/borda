@@ -3,6 +3,7 @@
 mod calc;
 mod dock;
 mod flyout;
+mod notch;
 mod palette;
 mod settings;
 mod shell;
@@ -207,11 +208,31 @@ fn main() {
                 })
             };
 
+            // Welded monolith bridge: flattens Dock's top/bottom border & corners when Palette fuses 1:1
+            let on_dock_welded: Arc<dyn Fn(bool, &mut App) + Send + Sync> = {
+                let dock_slot = Arc::clone(&dock_slot);
+                Arc::new(move |fused: bool, cx: &mut App| {
+                    if let Some(dock_win) = *dock_slot.lock() {
+                        let _ = dock_win.update(cx, |dock, _w, cx| {
+                            dock.set_welded_fusion(fused, cx);
+                        });
+                    }
+                })
+            };
+
+            let on_reset_dock_fusion: Arc<dyn Fn(&mut App) + Send + Sync> = {
+                let on_dock_welded = Arc::clone(&on_dock_welded);
+                Arc::new(move |cx: &mut App| {
+                    on_dock_welded(false, cx);
+                })
+            };
+
             // 1) Pre-warmed, hidden, focusable Command Palette + Clipboard window
             let cfg_init = shared_cfg.lock().clone();
             let palette_bounds =
-                cx.update(|cx| Bounds::centered(None, size(px(640.0), px(412.0)), cx));
+                cx.update(|cx| Bounds::centered(None, size(px(596.0), px(54.0)), cx));
             let cfg_for_pal = cfg_init.clone();
+            let on_welded_pal = Arc::clone(&on_dock_welded);
             let palette_window = cx
                 .open_window(
                     WindowOptions {
@@ -227,7 +248,15 @@ fn main() {
                         ..Default::default()
                     },
                     move |window, cx| {
-                        cx.new(|cx| PaletteView::new(cfg_for_pal, on_palette_command, window, cx))
+                        cx.new(|cx| {
+                            PaletteView::new(
+                                cfg_for_pal,
+                                on_palette_command,
+                                on_welded_pal,
+                                window,
+                                cx,
+                            )
+                        })
                     },
                 )
                 .await
@@ -240,6 +269,7 @@ fn main() {
             let cfg_for_flyout = cfg_init.clone();
             let on_cfg_fly = Arc::clone(&on_config_changed);
             let on_set_fly = Arc::clone(&on_open_settings);
+            let on_reset_fly = Arc::clone(&on_reset_dock_fusion);
             let flyout_window = cx
                 .open_window(
                     WindowOptions {
@@ -256,7 +286,14 @@ fn main() {
                     },
                     move |window, cx| {
                         cx.new(|cx| {
-                            FlyoutView::new(cfg_for_flyout, on_cfg_fly, on_set_fly, window, cx)
+                            FlyoutView::new(
+                                cfg_for_flyout,
+                                on_cfg_fly,
+                                on_set_fly,
+                                on_reset_fly,
+                                window,
+                                cx,
+                            )
                         })
                     },
                 )

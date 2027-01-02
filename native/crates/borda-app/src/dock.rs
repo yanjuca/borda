@@ -1,4 +1,5 @@
 use crate::flyout::{AppMenuContext, FlyoutMode, FlyoutView, WindowPreviewContext};
+use crate::notch::{BG_OLED, BORDER_OLED};
 use crate::palette::{PaletteMode, PaletteView};
 use crate::shell::restore_native_shell;
 use crate::win_bridge::{
@@ -183,6 +184,7 @@ pub struct DockView {
     hover_seq: u64,
     drag_state: Option<DragReorderState>,
     suppress_next_click: bool,
+    welded_fusion: bool,
     palette_window: WindowHandle<PaletteView>,
     flyout_window: WindowHandle<FlyoutView>,
     on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
@@ -270,6 +272,7 @@ impl DockView {
             hover_seq: 0,
             drag_state: None,
             suppress_next_click: false,
+            welded_fusion: false,
             palette_window,
             flyout_window,
             on_config_changed,
@@ -285,6 +288,13 @@ impl DockView {
         self.groups = build_dock_groups(&self.cfg, &self.last_snapshot);
         self.sync_icons_and_bounds(window, cx);
         cx.notify();
+    }
+
+    pub fn set_welded_fusion(&mut self, fused: bool, cx: &mut Context<Self>) {
+        if self.welded_fusion != fused {
+            self.welded_fusion = fused;
+            cx.notify();
+        }
     }
 
     pub fn update_windows(
@@ -595,6 +605,9 @@ impl Render for DockView {
         let dragging_idx = self.drag_state.filter(|d| d.active).map(|d| d.current_idx);
         let groups = self.groups.clone();
 
+        let fused_bottom = self.welded_fusion && self.cfg.edge == Edge::Bottom;
+        let fused_top = self.welded_fusion && self.cfg.edge == Edge::Top;
+
         div()
             .size_full()
             .bg(rgba(0x00000000))
@@ -620,10 +633,23 @@ impl Render for DockView {
                     .justify_between()
                     .px(px(if is_vertical { 5.0 } else { 10.0 }))
                     .py(px(if is_vertical { 10.0 } else { 4.0 }))
-                    .bg(rgb(0x050507))
-                    .border_1()
-                    .border_color(rgb(0x27272a))
-                    .rounded(px(radius))
+                    .bg(rgb(BG_OLED))
+                    .border_color(rgb(BORDER_OLED))
+                    .when(!fused_bottom && !fused_top, |d| {
+                        d.border_1().rounded(px(radius))
+                    })
+                    .when(fused_bottom, |d| {
+                        d.border_l_1()
+                            .border_r_1()
+                            .border_b_1()
+                            .rounded_b(px(radius))
+                    })
+                    .when(fused_top, |d| {
+                        d.border_l_1()
+                            .border_r_1()
+                            .border_t_1()
+                            .rounded_t(px(radius))
+                    })
                     .text_color(rgb(0xf4f4f5))
                     // App Icons Strip (Pinned + Running Windows)
                     .child(
