@@ -654,9 +654,11 @@ impl PaletteView {
             }
             move_resize_palette_hwnd(px_x, px_y, px_w, px_h);
             reveal_palette_hwnd();
+            // Do NOT call `window.activate_window()` here: GPUI's Windows `activate()` runs
+            // `set_window_placement()` on first activation, teleporting the HWND back to its
+            // initial `open_window` bounds! `reveal_palette_hwnd()` already activates & focuses.
             let _ = win_handle.update(cx, |_, window, cx| {
                 window.refresh();
-                window.activate_window();
                 window.focus(&focus, cx);
             });
         })

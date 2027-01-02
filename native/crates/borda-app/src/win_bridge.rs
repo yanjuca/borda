@@ -1,7 +1,9 @@
 use gpui::Window;
+use parking_lot::{Condvar, Mutex};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCSTR;
 use windows::Win32::Foundation::{BOOL, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -10,8 +12,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, VK_MENU,
+    ReleaseCapture, SendInput, SetActiveWindow, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
@@ -31,6 +33,189 @@ static PALETTE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static FLYOUT_VISIBLE: AtomicBool = AtomicBool::new(false);
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
 static DOCK_HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+const DOCK_ANIM_DURATION_MS: f64 = 1000.0;
+const DOCK_MENU_REVEAL_MS: f64 = 220.0;
+
+struct DockAnimState {
+    has_geom: bool,
+    rest_x: i32,
+    rest_y: i32,
+    rest_w: i32,
+    rest_h: i32,
+    hidden_x: i32,
+    hidden_y: i32,
+    /// 0.0 = completely hidden off-screen, 1.0 = fully visible at resting position
+    current_p: f64,
+    from_p: f64,
+    target_p: f64,
+    duration_ms: f64,
+    start: Instant,
+    animating: bool,
+    last_applied_pos: Option<(i32, i32)>,
+}
+
+impl Default for DockAnimState {
+    fn default() -> Self {
+        Self {
+            has_geom: false,
+            rest_x: 0,
+            rest_y: 0,
+            rest_w: 0,
+            rest_h: 0,
+            hidden_x: 0,
+            hidden_y: 0,
+            // Start hidden off-screen so launch glides in smoothly with cubic-bezier(.04,.78,.15,.98)!
+            current_p: 0.0,
+            from_p: 0.0,
+            target_p: 1.0,
+            duration_ms: DOCK_ANIM_DURATION_MS,
+            start: Instant::now(),
+            animating: true,
+            last_applied_pos: None,
+        }
+    }
+}
+
+static DOCK_ANIM: OnceLock<(Mutex<DockAnimState>, Condvar)> = OnceLock::new();
+
+fn dock_anim_sync() -> &'static (Mutex<DockAnimState>, Condvar) {
+    DOCK_ANIM.get_or_init(|| {
+        let pair = (Mutex::new(DockAnimState::default()), Condvar::new());
+        std::thread::spawn(|| {
+            dock_animator_loop();
+        });
+        pair
+    })
+}
+
+/// Exact CSS `cubic-bezier(x1, y1, x2, y2)` solver (Newton-Raphson + bisection fallback).
+fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let cx = 3.0 * x1;
+    let bx = 3.0 * (x2 - x1) - cx;
+    let ax = 1.0 - cx - bx;
+
+    let cy = 3.0 * y1;
+    let by = 3.0 * (y2 - y1) - cy;
+    let ay = 1.0 - cy - by;
+
+    let sample_x = |u: f64| ((ax * u + bx) * u + cx) * u;
+    let sample_dx = |u: f64| (3.0 * ax * u + 2.0 * bx) * u + cx;
+    let sample_y = |u: f64| ((ay * u + by) * u + cy) * u;
+
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    let mut u = t;
+
+    for _ in 0..8 {
+        let err = sample_x(u) - t;
+        if err.abs() < 1e-6 {
+            return sample_y(u).clamp(0.0, 1.0);
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let dx = sample_dx(u);
+        if dx.abs() > 1e-6 {
+            let next = u - err / dx;
+            if next > lo && next < hi {
+                u = next;
+                continue;
+            }
+        }
+        u = 0.5 * (lo + hi);
+    }
+
+    for _ in 0..10 {
+        let err = sample_x(u) - t;
+        if err.abs() < 1e-6 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+    sample_y(u).clamp(0.0, 1.0)
+}
+
+fn dock_ease(t: f64) -> f64 {
+    cubic_bezier(0.04, 0.78, 0.15, 0.98, t)
+}
+
+fn lerp_pos(st: &DockAnimState, p: f64) -> (i32, i32) {
+    let x = st.hidden_x as f64 + (st.rest_x - st.hidden_x) as f64 * p;
+    let y = st.hidden_y as f64 + (st.rest_y - st.hidden_y) as f64 * p;
+    (x.round() as i32, y.round() as i32)
+}
+
+fn dock_animator_loop() {
+    let (lock, cvar) = dock_anim_sync();
+    loop {
+        let step_action: Option<(isize, i32, i32, bool, bool)> = {
+            let mut st = lock.lock();
+            while !st.animating || !st.has_geom || DOCK_HWND.load(Ordering::SeqCst) == 0 {
+                cvar.wait(&mut st);
+            }
+            let hwnd_val = DOCK_HWND.load(Ordering::SeqCst);
+            let elapsed_ms = st.start.elapsed().as_secs_f64() * 1000.0;
+            let raw_t = (elapsed_ms / st.duration_ms.max(1.0)).clamp(0.0, 1.0);
+            let eased = dock_ease(raw_t);
+            let next_p = (st.from_p + (st.target_p - st.from_p) * eased).clamp(0.0, 1.0);
+            st.current_p = next_p;
+
+            let (nx, ny) = lerp_pos(&st, next_p);
+            let moved = st.last_applied_pos != Some((nx, ny));
+            if moved {
+                st.last_applied_pos = Some((nx, ny));
+            }
+            let finished = raw_t >= 1.0;
+            let hide_on_finish = finished && st.target_p <= 0.001;
+            if finished {
+                st.current_p = st.target_p;
+                st.animating = false;
+            }
+            if moved || hide_on_finish {
+                Some((hwnd_val, nx, ny, moved, hide_on_finish))
+            } else {
+                None
+            }
+        };
+
+        if let Some((hwnd_val, nx, ny, moved, hide_on_finish)) = step_action {
+            unsafe {
+                let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+                if moved {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        nx,
+                        ny,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
+                if hide_on_finish {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+
+        // ~120fps DWM compositor slide cadence
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}
 
 pub fn hwnd_from_window(window: &Window) -> Option<isize> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -202,6 +387,8 @@ pub fn reveal_palette_hwnd() {
         PALETTE_VISIBLE.store(true, Ordering::SeqCst);
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(hwnd);
 
         if !SetForegroundWindow(hwnd).as_bool() {
             let unlock = [INPUT {
@@ -217,6 +404,8 @@ pub fn reveal_palette_hwnd() {
             }];
             let _ = SendInput(&unlock, std::mem::size_of::<INPUT>() as i32);
             let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
+            let _ = SetFocus(hwnd);
         }
     }
 }
@@ -305,6 +494,8 @@ pub fn reveal_flyout_hwnd(activate: bool) {
             let _ = ReleaseCapture();
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetActiveWindow(hwnd);
+            let _ = SetFocus(hwnd);
             if !SetForegroundWindow(hwnd).as_bool() {
                 let unlock = [INPUT {
                     r#type: INPUT_KEYBOARD,
@@ -319,6 +510,8 @@ pub fn reveal_flyout_hwnd(activate: bool) {
                 }];
                 let _ = SendInput(&unlock, std::mem::size_of::<INPUT>() as i32);
                 let _ = SetForegroundWindow(hwnd);
+                let _ = SetActiveWindow(hwnd);
+                let _ = SetFocus(hwnd);
             }
         } else {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -400,37 +593,94 @@ pub fn is_dock_held_for_menu() -> bool {
 /// and holds it visible for 400ms so the shell watcher never races with the menu's async reveal.
 pub fn reveal_dock_for_menu() {
     DOCK_HOLD_UNTIL_MS.store(now_epoch_ms().saturating_add(400), Ordering::Release);
-    set_dock_visible_hwnd(true);
+    set_dock_visible_with_duration(true, DOCK_MENU_REVEAL_MS);
 }
 
 pub fn set_dock_visible_hwnd(visible: bool) {
+    set_dock_visible_with_duration(visible, DOCK_ANIM_DURATION_MS);
+}
+
+fn set_dock_visible_with_duration(visible: bool, duration_ms: f64) {
     DOCK_VISIBLE.store(visible, Ordering::SeqCst);
     let hwnd_val = DOCK_HWND.load(Ordering::SeqCst);
     if hwnd_val == 0 {
         return;
     }
-    unsafe {
-        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
-        let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        if visible && !is_flyout_visible() && !is_palette_visible() {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
+
+    let (lock, cvar) = dock_anim_sync();
+    let (has_geom, start_pos, need_show) = {
+        let mut st = lock.lock();
+        let target_p = if visible { 1.0 } else { 0.0 };
+        st.from_p = st.current_p;
+        st.target_p = target_p;
+        st.duration_ms = duration_ms;
+        st.start = Instant::now();
+        st.animating = true;
+        let pos = if st.has_geom {
+            let p = lerp_pos(&st, st.current_p);
+            st.last_applied_pos = Some(p);
+            p
+        } else {
+            (0, 0)
+        };
+        (st.has_geom, pos, visible)
+    };
+
+    if need_show {
+        unsafe {
+            let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+            if has_geom {
+                let z_flags = if is_flyout_visible() || is_palette_visible() {
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
+                } else {
+                    SWP_NOSIZE | SWP_NOACTIVATE
+                };
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, start_pos.0, start_pos.1, 0, 0, z_flags);
+            }
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
+    cvar.notify_all();
 }
 
-pub fn position_dock_hwnd_physical(x: i32, y: i32, w: i32, h: i32) {
+pub fn position_dock_hwnd_physical(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    hidden_x: i32,
+    hidden_y: i32,
+) {
     let hwnd_val = DOCK_HWND.load(Ordering::SeqCst);
     if hwnd_val == 0 {
         return;
     }
+
+    let (lock, cvar) = dock_anim_sync();
+    let (cur_x, cur_y, should_wake) = {
+        let mut st = lock.lock();
+        let first_geom = !st.has_geom;
+        st.has_geom = true;
+        st.rest_x = x;
+        st.rest_y = y;
+        st.rest_w = w.max(1);
+        st.rest_h = h.max(1);
+        st.hidden_x = hidden_x;
+        st.hidden_y = hidden_y;
+        if first_geom {
+            // Smooth 1s cubic-bezier(.04,.78,.15,.98) glide-in right on startup!
+            st.current_p = 0.0;
+            st.from_p = 0.0;
+            st.target_p = if is_dock_visible() { 1.0 } else { 0.0 };
+            st.duration_ms = DOCK_ANIM_DURATION_MS;
+            st.start = Instant::now();
+            st.animating = st.target_p > 0.0;
+        }
+        let pos = lerp_pos(&st, st.current_p);
+        st.last_applied_pos = Some(pos);
+        (pos.0, pos.1, st.animating)
+    };
+
     let flags = if is_flyout_visible() || is_palette_visible() {
         SWP_NOACTIVATE | SWP_NOZORDER
     } else {
@@ -441,16 +691,34 @@ pub fn position_dock_hwnd_physical(x: i32, y: i32, w: i32, h: i32) {
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            x,
-            y,
+            cur_x,
+            cur_y,
             w.max(1),
             h.max(1),
             flags,
         );
     }
+    if should_wake {
+        cvar.notify_all();
+    }
 }
 
+/// Returns the Dock's true RESTING physical rect `[left, top, right, bottom]` so welded menus
+/// (Command Palette, Clipboard, Control Center, Calendar) and Intellihide always align to the
+/// resting Dock position rather than a mid-slide animation coordinate!
 pub fn get_dock_window_rect() -> Option<[i32; 4]> {
+    let (lock, _) = dock_anim_sync();
+    {
+        let st = lock.lock();
+        if st.has_geom {
+            return Some([
+                st.rest_x,
+                st.rest_y,
+                st.rest_x + st.rest_w,
+                st.rest_y + st.rest_h,
+            ]);
+        }
+    }
     let hwnd_val = DOCK_HWND.load(Ordering::SeqCst);
     if hwnd_val == 0 {
         return None;

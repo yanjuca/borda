@@ -217,10 +217,24 @@ fn main() {
                 })
             };
 
-            // 1) Pre-warmed, hidden, focusable Command Palette + Clipboard window
+            // 1) Pre-warmed, hidden, focusable Command Palette + Clipboard window (dock-anchored initial bounds)
+            let display_bounds = cx.update(|cx| {
+                cx.primary_display()
+                    .map(|d| d.bounds())
+                    .unwrap_or_else(|| {
+                        Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0)))
+                    })
+            });
             let cfg_init = shared_cfg.lock().clone();
-            let palette_bounds =
-                cx.update(|cx| Bounds::centered(None, size(px(596.0), px(54.0)), cx));
+            let pal_init_w = px(520.0);
+            let pal_init_h = px(54.0);
+            let palette_bounds = Bounds::new(
+                point(
+                    display_bounds.origin.x + (display_bounds.size.width - pal_init_w) / 2.0,
+                    display_bounds.origin.y + display_bounds.size.height - pal_init_h - px(62.0),
+                ),
+                size(pal_init_w, pal_init_h),
+            );
             let cfg_for_pal = cfg_init.clone();
             let on_welded_pal = Arc::clone(&on_dock_welded);
             let palette_window = cx
@@ -254,8 +268,15 @@ fn main() {
             *palette_slot.lock() = Some(palette_window);
 
             // 2) Pre-warmed, hidden, focusable FlyoutWindow (Control Center, Calendar, Context Menus, Previews)
-            let flyout_bounds =
-                cx.update(|cx| Bounds::centered(None, size(px(372.0), px(360.0)), cx));
+            let fly_init_w = px(408.0);
+            let fly_init_h = px(448.0);
+            let flyout_bounds = Bounds::new(
+                point(
+                    display_bounds.origin.x + (display_bounds.size.width - fly_init_w) / 2.0,
+                    display_bounds.origin.y + display_bounds.size.height - fly_init_h - px(62.0),
+                ),
+                size(fly_init_w, fly_init_h),
+            );
             let cfg_for_flyout = cfg_init.clone();
             let on_cfg_fly = Arc::clone(&on_config_changed);
             let on_set_fly = Arc::clone(&on_open_settings);
@@ -291,18 +312,11 @@ fn main() {
                 .expect("failed to create FlyoutWindow");
             *flyout_slot.lock() = Some(flyout_window);
 
-            // 3) Permanent WS_EX_NOACTIVATE transparent OLED Dock window
-            let display_bounds = cx.update(|cx| {
-                cx.primary_display()
-                    .map(|d| d.bounds())
-                    .unwrap_or_else(|| {
-                        Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0)))
-                    })
-            });
+            // 3) Permanent WS_EX_NOACTIVATE transparent OLED Dock window (starts off-screen for smooth 1s glide-in!)
             let init_w = px(480.0);
             let init_h = px(52.0);
             let dock_x = display_bounds.origin.x + (display_bounds.size.width - init_w) / 2.0;
-            let dock_y = display_bounds.origin.y + display_bounds.size.height - init_h - px(10.0);
+            let dock_y = display_bounds.origin.y + display_bounds.size.height + px(2.0);
 
             let cfg_for_dock = cfg_init.clone();
             let on_cfg_dock = Arc::clone(&on_config_changed);

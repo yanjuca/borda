@@ -552,9 +552,11 @@ impl FlyoutView {
             }
             move_resize_flyout_hwnd(px_x, px_y, px_w, px_h);
             reveal_flyout_hwnd(true);
+            // Do NOT call `window.activate_window()` here: GPUI's Windows `activate()` runs
+            // `set_window_placement()` on first activation, teleporting the HWND back to its
+            // initial `open_window` bounds! `reveal_flyout_hwnd(true)` already activates & focuses.
             let _ = win_handle.update(cx, |_, window, cx| {
                 window.refresh();
-                window.activate_window();
                 window.focus(&focus, cx);
             });
         })

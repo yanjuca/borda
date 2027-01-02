@@ -432,9 +432,16 @@ impl DockView {
             ),
         };
 
+        let (hidden_x, hidden_y) = match self.cfg.edge {
+            Edge::Bottom => (phys_x, monitor.y + monitor.height + 2),
+            Edge::Top => (phys_x, monitor.y - phys_h - 2),
+            Edge::Left => (monitor.x - phys_w - 2, phys_y),
+            Edge::Right => (monitor.x + monitor.width + 2, phys_y),
+        };
+
         let win_handle = window.window_handle();
         cx.spawn(async move |_this, cx| {
-            position_dock_hwnd_physical(phys_x, phys_y, phys_w, phys_h);
+            position_dock_hwnd_physical(phys_x, phys_y, phys_w, phys_h, hidden_x, hidden_y);
             let _ = win_handle.update(cx, |_, window, _| {
                 window.refresh();
             });
