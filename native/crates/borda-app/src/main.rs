@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assets;
 mod calc;
 mod dock;
 mod flyout;
@@ -9,10 +10,11 @@ mod settings;
 mod shell;
 mod win_bridge;
 
+use assets::BordaAssets;
 use borda_core::config::{self, BarMode, BordaConfig, load_or_create_config};
 use borda_core::events::{CoreEvent, create_event_bus};
 use borda_core::win::{clipboard, hotkeys, launcher, systray};
-use dock::DockView;
+use dock::{ActiveDockPanel, DockView};
 use flyout::{FlyoutMode, FlyoutView};
 use gpui::{
     App, AppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
@@ -52,8 +54,11 @@ fn main() {
         cfg.clipboard_history_enabled,
     );
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        cx.spawn(async move |cx| {
+    gpui_platform::application()
+        .with_assets(BordaAssets)
+        .run(move |cx: &mut App| {
+            assets::load_embedded_fonts(cx);
+            cx.spawn(async move |cx| {
             let dock_slot: Arc<Mutex<Option<WindowHandle<DockView>>>> = Arc::new(Mutex::new(None));
             let palette_slot: Arc<Mutex<Option<WindowHandle<PaletteView>>>> =
                 Arc::new(Mutex::new(None));
@@ -198,24 +203,29 @@ fn main() {
                 })
             };
 
-            // Welded monolith bridge: flattens Dock's top/bottom border & corners when Palette fuses 1:1
-            let on_dock_welded: Arc<dyn Fn(bool, &mut App) + Send + Sync> = {
+            // Welded monolith bridge: flattens Dock's top/bottom border & expands laterally when needed!
+            let on_dock_welded: Arc<dyn Fn(Option<f32>, &mut App) + Send + Sync> = {
                 let dock_slot = Arc::clone(&dock_slot);
-                Arc::new(move |fused: bool, cx: &mut App| {
+                Arc::new(move |min_w: Option<f32>, cx: &mut App| {
                     if let Some(dock_win) = *dock_slot.lock() {
-                        let _ = dock_win.update(cx, |dock, _w, cx| {
-                            dock.set_welded_fusion(fused, cx);
+                        let _ = dock_win.update(cx, |dock, window, cx| {
+                            dock.set_welded_fusion(min_w, window, cx);
                         });
                     }
                 })
             };
 
-            let on_reset_dock_fusion: Arc<dyn Fn(&mut App) + Send + Sync> = {
-                let on_dock_welded = Arc::clone(&on_dock_welded);
-                Arc::new(move |cx: &mut App| {
-                    on_dock_welded(false, cx);
-                })
-            };
+            let on_active_panel_changed: Arc<dyn Fn(Option<ActiveDockPanel>, &mut App) + Send + Sync> =
+                {
+                    let dock_slot = Arc::clone(&dock_slot);
+                    Arc::new(move |panel: Option<ActiveDockPanel>, cx: &mut App| {
+                        if let Some(dock_win) = *dock_slot.lock() {
+                            let _ = dock_win.update(cx, |dock, _w, cx| {
+                                dock.set_active_panel(panel, cx);
+                            });
+                        }
+                    })
+                };
 
             // 1) Pre-warmed, hidden, focusable Command Palette + Clipboard window (dock-anchored initial bounds)
             let display_bounds = cx.update(|cx| {
@@ -280,7 +290,8 @@ fn main() {
             let cfg_for_flyout = cfg_init.clone();
             let on_cfg_fly = Arc::clone(&on_config_changed);
             let on_set_fly = Arc::clone(&on_open_settings);
-            let on_reset_fly = Arc::clone(&on_reset_dock_fusion);
+            let on_fusion_fly = Arc::clone(&on_dock_welded);
+            let on_panel_fly = Arc::clone(&on_active_panel_changed);
             let flyout_window = cx
                 .open_window(
                     WindowOptions {
@@ -301,7 +312,8 @@ fn main() {
                                 cfg_for_flyout,
                                 on_cfg_fly,
                                 on_set_fly,
-                                on_reset_fly,
+                                on_fusion_fly,
+                                on_panel_fly,
                                 window,
                                 cx,
                             )

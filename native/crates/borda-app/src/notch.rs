@@ -1,10 +1,10 @@
 use gpui::{
-    Bounds, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled as _, Window, canvas, point, px,
-    rgb,
+    Bounds, Corners, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled as _, Window, canvas,
+    fill, hsla, point, px, rgb, size,
 };
 
 pub const BG_OLED: u32 = 0x000000;
-pub const BORDER_OLED: u32 = 0x26262a;
+pub const BORDER_OLED: u32 = 0x1e1e23;
 
 /// Exact CSS `cubic-bezier(x1, y1, x2, y2)` solver (Newton-Raphson + bisection fallback).
 pub fn cubic_bezier_f64(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
@@ -167,4 +167,84 @@ pub fn inverted_corner(
     .w(px(box_w))
     .h(px(box_h))
     .flex_shrink_0()
+}
+
+/// Signature Borda Abyss halftone dot-matrix backdrop rendered on GPU (Prints 1 & 2).
+/// Two soft radial plumes illuminate a crisp 5.5px halftone dot grid in the corners while keeping
+/// the center pure OLED black for razor-sharp contrast.
+pub fn abyss_backdrop() -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| (),
+        |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
+            let x0: f32 = bounds.origin.x.into();
+            let y0: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w < 16.0 || h < 16.0 {
+                return;
+            }
+
+            let step = 5.5_f32;
+            let dot_d = 2.1_f32;
+            let radii = Corners::all(px(1.05));
+
+            // Two organic corner plumes (top-left & bottom-right, matching Prints 1 & 2!)
+            let p1x = w * 0.14;
+            let p1y = h * 0.16;
+            let r1x = (w * 0.42).max(60.0);
+            let r1y = (h * 0.42).max(60.0);
+
+            let p2x = w * 0.88;
+            let p2y = h * 0.78;
+            let r2x = (w * 0.36).max(50.0);
+            let r2y = (h * 0.38).max(50.0);
+
+            let mut y = 3.0_f32;
+            while y < h - 2.0 {
+                let dy1 = (y - p1y) / r1y;
+                let dy2 = (y - p2y) / r2y;
+                let dy1_sq = dy1 * dy1;
+                let dy2_sq = dy2 * dy2;
+                if dy1_sq < 1.0 || dy2_sq < 1.0 {
+                    let mut x = 3.0_f32;
+                    while x < w - 2.0 {
+                        let dx1 = (x - p1x) / r1x;
+                        let d1 = dx1 * dx1 + dy1_sq;
+                        let a1 = if d1 < 1.0 {
+                            let f = 1.0 - d1;
+                            f * f * 0.25
+                        } else {
+                            0.0
+                        };
+
+                        let dx2 = (x - p2x) / r2x;
+                        let d2 = dx2 * dx2 + dy2_sq;
+                        let a2 = if d2 < 1.0 {
+                            let f = 1.0 - d2;
+                            f * f * 0.18
+                        } else {
+                            0.0
+                        };
+
+                        let alpha = (a1 + a2).min(0.28);
+                        if alpha > 0.018 {
+                            let quad = fill(
+                                Bounds::new(
+                                    point(px(x0 + x), px(y0 + y)),
+                                    size(px(dot_d), px(dot_d)),
+                                ),
+                                hsla(0.0, 0.0, 0.92, alpha),
+                            )
+                            .corner_radii(radii);
+                            window.paint_quad(quad);
+                        }
+                        x += step;
+                    }
+                }
+                y += step;
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }

@@ -1,3 +1,4 @@
+use crate::assets::{FONT_DISPLAY, FONT_SANS, ph_icon};
 use crate::flyout::{AppMenuContext, FlyoutMode, FlyoutView, WindowPreviewContext};
 use crate::notch::{BG_OLED, BORDER_OLED};
 use crate::win_bridge::{
@@ -169,6 +170,12 @@ fn wave_scale(icon_center_px: f32, mouse_axis_px: Option<f32>, mag_strength: f32
     1.0 + mag_strength.clamp(0.0, 1.0) * 0.38 * t
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveDockPanel {
+    ControlCenter,
+    Calendar,
+}
+
 pub struct DockView {
     cfg: BordaConfig,
     clock: SharedString,
@@ -182,7 +189,10 @@ pub struct DockView {
     hover_seq: u64,
     drag_state: Option<DragReorderState>,
     suppress_next_click: bool,
-    welded_fusion: bool,
+    /// When `Some(min_w)`, the Dock fuses into a single seamless monolith with the active panel
+    /// (stripping its top/bottom border & corners and expanding laterally to at least `min_w`!).
+    welded_fusion_min_w: Option<f32>,
+    active_panel: Option<ActiveDockPanel>,
     flyout_window: WindowHandle<FlyoutView>,
     on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
 }
@@ -268,7 +278,8 @@ impl DockView {
             hover_seq: 0,
             drag_state: None,
             suppress_next_click: false,
-            welded_fusion: false,
+            welded_fusion_min_w: None,
+            active_panel: None,
             flyout_window,
             on_config_changed,
         };
@@ -285,9 +296,22 @@ impl DockView {
         cx.notify();
     }
 
-    pub fn set_welded_fusion(&mut self, fused: bool, cx: &mut Context<Self>) {
-        if self.welded_fusion != fused {
-            self.welded_fusion = fused;
+    pub fn set_welded_fusion(
+        &mut self,
+        min_w: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.welded_fusion_min_w != min_w {
+            self.welded_fusion_min_w = min_w;
+            self.apply_dock_geometry(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_active_panel(&mut self, panel: Option<ActiveDockPanel>, cx: &mut Context<Self>) {
+        if self.active_panel != panel {
+            self.active_panel = panel;
             cx.notify();
         }
     }
@@ -396,7 +420,12 @@ impl DockView {
             (54.0, h)
         } else {
             // Exact tight fit: 24px outer pad + 32px left CC + N*44px icons + 56px right clock + gaps
-            let w = (item_count * 44.0 + 128.0).min((monitor.width as f64 / scale) - 24.0);
+            let natural_w = item_count * 44.0 + 128.0;
+            let expanded_w = match self.welded_fusion_min_w {
+                Some(min_w) => natural_w.max(min_w as f64),
+                None => natural_w,
+            };
+            let w = expanded_w.min((monitor.width as f64 / scale) - 24.0);
             (w, 52.0)
         };
 
@@ -601,11 +630,15 @@ impl Render for DockView {
         let dragging_idx = self.drag_state.filter(|d| d.active).map(|d| d.current_idx);
         let groups = self.groups.clone();
 
-        let fused_bottom = self.welded_fusion && self.cfg.edge == Edge::Bottom;
-        let fused_top = self.welded_fusion && self.cfg.edge == Edge::Top;
+        let fused = self.welded_fusion_min_w.is_some();
+        let fused_bottom = fused && self.cfg.edge == Edge::Bottom;
+        let fused_top = fused && self.cfg.edge == Edge::Top;
+        let cc_open = self.active_panel == Some(ActiveDockPanel::ControlCenter);
+        let cal_open = self.active_panel == Some(ActiveDockPanel::Calendar);
 
         div()
             .size_full()
+            .font_family(FONT_SANS)
             .bg(rgba(0x00000000))
             .on_mouse_move(cx.listener(Self::on_dock_mouse_move))
             .on_mouse_up(
@@ -647,7 +680,7 @@ impl Render for DockView {
                             .rounded_t(px(radius))
                     })
                     .text_color(rgb(0xf4f4f5))
-                    // Left: Control Center toggle button (exact Prints 1, 2, 3 placement!)
+                    // Left: Control Center toggle (Phosphor List when closed -> SlidersHorizontal when open!)
                     .child(
                         div()
                             .id("dock-btn-cc")
@@ -656,49 +689,15 @@ impl Render for DockView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(rgb(0x1f1f23)))
+                            .hover(|s| s.bg(rgb(0x141418)))
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.open_flyout(FlyoutMode::ControlCenter, false, cx);
                             }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.5))
-                                    .child(
-                                        div()
-                                            .w(px(14.0))
-                                            .h(px(4.0))
-                                            .rounded(px(99.0))
-                                            .bg(rgb(0x3f3f46))
-                                            .flex()
-                                            .items_center()
-                                            .justify_end()
-                                            .px(px(1.0))
-                                            .child(
-                                                div()
-                                                    .size(px(3.0))
-                                                    .rounded(px(99.0))
-                                                    .bg(rgb(0xf4f4f5)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(14.0))
-                                            .h(px(4.0))
-                                            .rounded(px(99.0))
-                                            .bg(rgb(0x3f3f46))
-                                            .flex()
-                                            .items_center()
-                                            .px(px(1.0))
-                                            .child(
-                                                div()
-                                                    .size(px(3.0))
-                                                    .rounded(px(99.0))
-                                                    .bg(rgb(0xa1a1aa)),
-                                            ),
-                                    ),
-                            ),
+                            .child(if cc_open {
+                                ph_icon("icons/sliders-horizontal.svg", 17.0, 0xffffff)
+                            } else {
+                                ph_icon("icons/list.svg", 17.0, 0x9ca3af)
+                            }),
                     )
                     // Center: App Icons Strip (Pinned + Running Windows)
                     .child(
@@ -752,13 +751,11 @@ impl Render for DockView {
                                     .justify_center()
                                     .gap(px(2.0))
                                     .bg(if is_dragged {
-                                        rgb(0x27272a)
-                                    } else if is_active {
-                                        rgb(0x18181b)
+                                        rgb(0x1e1e23)
                                     } else {
                                         rgba(0x00000000)
                                     })
-                                    .hover(|s| s.bg(rgb(0x222226)))
+                                    .hover(|s| s.bg(rgb(0x141418)))
                                     .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
                                         if *hovered {
                                             this.schedule_hover_preview(idx, cx);
@@ -828,9 +825,9 @@ impl Render for DockView {
                                         div()
                                             .h(px(3.0))
                                             .w(px(if is_active {
-                                                14.0
+                                                10.0
                                             } else if is_running {
-                                                6.0
+                                                3.5
                                             } else {
                                                 0.0
                                             }))
@@ -847,17 +844,26 @@ impl Render for DockView {
                                     )
                             })),
                     )
-                    // Right: Clock (toggles Calendar & Notifications)
+                    // Right: Clock in Rubik (toggles Calendar & Notifications; bright white bold when open!)
                     .child(
                         div()
                             .id("dock-btn-clock")
-                            .px(px(9.0))
+                            .px(px(10.0))
                             .py(px(6.0))
                             .rounded(px(9.0))
-                            .hover(|s| s.bg(rgb(0x1f1f23)))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
+                            .hover(|s| s.bg(rgb(0x141418)))
+                            .font_family(FONT_DISPLAY)
+                            .text_size(px(13.5))
+                            .font_weight(if cal_open {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::SEMIBOLD
+                            })
+                            .text_color(if cal_open {
+                                rgb(0xffffff)
+                            } else {
+                                rgb(0xa1a1aa)
+                            })
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.open_flyout(FlyoutMode::Calendar, false, cx);
                             }))

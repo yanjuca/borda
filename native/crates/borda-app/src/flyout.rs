@@ -1,4 +1,6 @@
-use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, borda_bezier, inverted_corner};
+use crate::assets::{FONT_DISPLAY, FONT_SANS, ph_icon};
+use crate::dock::ActiveDockPanel;
+use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, abyss_backdrop, borda_bezier, inverted_corner};
 use crate::shell::{apply_native_shell, restore_native_shell};
 use crate::win_bridge::{
     configure_flyout_hwnd, dock_hwnd_val, get_cursor_pos_px, get_dock_window_rect,
@@ -18,8 +20,7 @@ use borda_core::win::windows::{self as win_mgr, WindowInfo};
 use gpui::{
     Animation, AnimationExt as _, App, Context, FocusHandle, Focusable, FontWeight, Image,
     ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseUpEvent,
-    ObjectFit, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Subscription, Window, div, img, prelude::FluentBuilder as _, px,
+    ObjectFit, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Window, div, img, prelude::FluentBuilder as _, px,
     rgb, rgba,
 };
 use std::collections::HashMap;
@@ -124,23 +125,42 @@ fn first_weekday_of_month(year: i32, month: u16) -> u16 {
     ((y + y / 4 - y / 100 + y / 400 + T[m - 1] + 1) % 7) as u16
 }
 
-fn flyout_dimensions(mode: &FlyoutMode, has_media: bool, has_brightness: bool, has_tray: bool) -> (f32, f32) {
+fn format_net_speed(bytes_per_sec: u64) -> String {
+    if bytes_per_sec < 1024 {
+        format!("{} B/s", bytes_per_sec)
+    } else if bytes_per_sec < 1024 * 1024 {
+        format!("{} KB/s", bytes_per_sec / 1024)
+    } else {
+        format!("{:.1} MB/s", bytes_per_sec as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn flyout_dimensions(
+    mode: &FlyoutMode,
+    has_media: bool,
+    has_brightness: bool,
+    tray_expanded: bool,
+    power_expanded: bool,
+) -> (f32, f32) {
     match mode {
         FlyoutMode::ControlCenter => {
-            // Exact non-clipping budget: 24px card pad + 56px toggles + 68px audio + 34px footer + gaps
-            let mut h = 232.0;
+            // Exact Print 1 compact proportions: 28px pad + 64px tiles + 34px vol + 24px telemetry + 28px footer + gaps
+            let mut h = 216.0;
             if has_brightness {
-                h += 62.0;
+                h += 34.0;
             }
             if has_media {
-                h += 76.0;
+                h += 66.0;
             }
-            if has_tray {
-                h += 58.0;
+            if tray_expanded {
+                h += 54.0;
+            }
+            if power_expanded {
+                h += 44.0;
             }
             (376.0, h)
         }
-        FlyoutMode::Calendar => (360.0, 448.0),
+        FlyoutMode::Calendar => (368.0, 496.0),
         FlyoutMode::AppMenu(ctx) => {
             let rows = 3 + if ctx.hwnds.is_empty() { 0 } else { 1 };
             (236.0, (rows as f32) * 36.0 + 44.0)
@@ -160,7 +180,7 @@ const EAR_SIZE: f32 = 16.0;
 enum WeldStyle {
     Floating,
     WeldedEars,
-    WeldedFlush,
+    WeldedMonolith,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +205,9 @@ pub struct FlyoutView {
     target_panel_h: f32,
     open_seq: usize,
     closing: bool,
+    tray_expanded: bool,
+    power_expanded: bool,
+    cal_month_offset: i32,
     last_blur_dismiss: Option<(Instant, ToggleKind)>,
     refresh_seq: u64,
     audio: Option<AudioState>,
@@ -199,7 +222,8 @@ pub struct FlyoutView {
     focus_handle: FocusHandle,
     on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
     on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
-    on_reset_dock_fusion: Arc<dyn Fn(&mut App) + Send + Sync>,
+    on_dock_fusion: Arc<dyn Fn(Option<f32>, &mut App) + Send + Sync>,
+    on_active_panel_changed: Arc<dyn Fn(Option<ActiveDockPanel>, &mut App) + Send + Sync>,
     _activation_sub: Subscription,
 }
 
@@ -208,13 +232,30 @@ impl FlyoutView {
         cfg: BordaConfig,
         on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
         on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
-        on_reset_dock_fusion: Arc<dyn Fn(&mut App) + Send + Sync>,
+        on_dock_fusion: Arc<dyn Fn(Option<f32>, &mut App) + Send + Sync>,
+        on_active_panel_changed: Arc<dyn Fn(Option<ActiveDockPanel>, &mut App) + Send + Sync>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         if let Some(hwnd) = hwnd_from_window(window) {
             configure_flyout_hwnd(hwnd);
         }
+
+        // Live 1s clock ticker ONLY while Calendar is open (0% idle cost!)
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_going = this.update(cx, |flyout, cx| {
+                    if is_flyout_visible() && matches!(flyout.mode, FlyoutMode::Calendar) {
+                        cx.notify();
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         let focus_handle = cx.focus_handle();
         let _activation_sub = cx.observe_window_activation(window, |this, window, cx| {
@@ -238,6 +279,9 @@ impl FlyoutView {
             target_panel_h: 360.0,
             open_seq: 0,
             closing: false,
+            tray_expanded: false,
+            power_expanded: false,
+            cal_month_offset: 0,
             last_blur_dismiss: None,
             refresh_seq: 0,
             audio: None,
@@ -255,7 +299,8 @@ impl FlyoutView {
             focus_handle,
             on_config_changed,
             on_open_settings,
-            on_reset_dock_fusion,
+            on_dock_fusion,
+            on_active_panel_changed,
             _activation_sub,
         }
     }
@@ -281,7 +326,9 @@ impl FlyoutView {
         }
         let is_welded = !matches!(self.weld_style, WeldStyle::Floating);
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        (self.on_active_panel_changed)(None, cx);
         if !is_welded {
+            (self.on_dock_fusion)(None, cx);
             hide_flyout_hwnd();
             cx.notify();
             return;
@@ -301,6 +348,8 @@ impl FlyoutView {
             let _ = this.update(cx, |flyout, cx| {
                 if flyout.open_seq == close_seq && flyout.closing {
                     flyout.closing = false;
+                    (flyout.on_dock_fusion)(None, cx);
+                    (flyout.on_active_panel_changed)(None, cx);
                     hide_flyout_hwnd();
                     cx.notify();
                 }
@@ -316,7 +365,7 @@ impl FlyoutView {
         panel_h: f32,
         at_cursor: bool,
         scale_factor: f64,
-    ) -> (WeldStyle, i32, i32, i32, i32) {
+    ) -> (WeldStyle, f32, i32, i32, i32, i32) {
         let monitor = taskbar::get_primary_monitor_bounds(dock_hwnd_val());
         let scale = scale_factor.max(0.5);
         let can_weld = matches!(mode, FlyoutMode::ControlCenter | FlyoutMode::Calendar)
@@ -331,40 +380,37 @@ impl FlyoutView {
         let dock_logical_w = ((dock_r[2] - dock_r[0]) as f64 / scale) as f32;
 
         if can_weld {
-            let use_ears = dock_logical_w >= panel_w + EAR_SIZE * 2.0 + 18.0;
-            let weld = if use_ears {
-                WeldStyle::WeldedEars
-            } else {
-                WeldStyle::WeldedFlush
-            };
-            let total_w = if use_ears {
-                panel_w + EAR_SIZE * 2.0
-            } else {
-                panel_w
-            };
-            let phys_w = (total_w as f64 * scale).round() as i32;
-            let phys_h = (panel_h as f64 * scale).round() as i32;
-            let overlap_px = (1.0 * scale).round().max(1.0) as i32;
+            let use_ears = self.cfg.mode == BarMode::Docked
+                || dock_logical_w >= panel_w + EAR_SIZE * 2.0 + 18.0;
+            let overlap_px = scale.round().max(1.0) as i32;
             let pad = (8.0 * scale).round() as i32;
-
-            // Center panel smoothly on the dock (exact Print 1 & Print 2 alignment!)
-            let dock_center_x = (dock_r[0] + dock_r[2]) / 2;
-            let mut x = dock_center_x - phys_w / 2;
-            x = x.clamp(
-                monitor.x + pad,
-                (monitor.x + monitor.width - phys_w - pad).max(monitor.x + pad),
-            );
-
+            let phys_h = (panel_h as f64 * scale).round() as i32;
             let y = match self.cfg.edge {
                 Edge::Bottom => dock_r[1] - phys_h + overlap_px,
                 Edge::Top => dock_r[3] - overlap_px,
                 _ => dock_r[1] - phys_h + overlap_px,
             };
-            return (weld, x, y, phys_w, phys_h);
+
+            if use_ears {
+                let total_w = panel_w + EAR_SIZE * 2.0;
+                let phys_w = (total_w as f64 * scale).round() as i32;
+                let dock_center_x = (dock_r[0] + dock_r[2]) / 2;
+                let x = (dock_center_x - phys_w / 2).clamp(
+                    monitor.x + pad,
+                    (monitor.x + monitor.width - phys_w - pad).max(monitor.x + pad),
+                );
+                return (WeldStyle::WeldedEars, panel_w, x, y, phys_w, phys_h);
+            }
+
+            // Narrow Pill Dock (< panel_w + 50px): fuse 1:1 monolith & expand Dock laterally (0 overhang!)
+            let fused_w = dock_logical_w.max(panel_w);
+            let phys_w = (fused_w as f64 * scale).round() as i32;
+            let x = monitor.x + (monitor.width - phys_w) / 2;
+            return (WeldStyle::WeldedMonolith, fused_w, x, y, phys_w, phys_h);
         }
 
         let (x, y, pw, ph) = self.compute_anchored_rect(panel_w, panel_h, at_cursor, scale_factor);
-        (WeldStyle::Floating, x, y, pw, ph)
+        (WeldStyle::Floating, panel_w, x, y, pw, ph)
     }
 
     pub fn open_window_preview(
@@ -384,7 +430,7 @@ impl FlyoutView {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let req_seq = self.refresh_seq;
 
-        let (w, h) = flyout_dimensions(&self.mode, false, false, false);
+        let (w, h) = flyout_dimensions(&self.mode, false, false, false, false);
         self.target_panel_w = w;
         self.target_panel_h = h;
         let (px_x, px_y, px_w, px_h) =
@@ -520,7 +566,7 @@ impl FlyoutView {
     ) {
         // Strictly mutually exclusive with Command Palette / Clipboard!
         hide_palette_hwnd(false);
-        (self.on_reset_dock_fusion)(cx);
+        (self.on_dock_fusion)(None, cx);
 
         let cur_kind = toggle_kind_of(&self.mode);
         let req_kind = toggle_kind_of(&mode);
@@ -552,19 +598,43 @@ impl FlyoutView {
         }
 
         self.closing = false;
+        self.tray_expanded = false;
+        self.power_expanded = false;
+        self.cal_month_offset = 0;
         self.mode = mode.clone();
         self.open_seq = self.open_seq.wrapping_add(1);
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let has_media = self.media.as_ref().is_some_and(|m| m.available);
         let has_brightness = self.overview.as_ref().is_some_and(|o| o.brightness.supported);
-        let has_tray = !self.tray_items.is_empty();
-        let (w, h) = flyout_dimensions(&self.mode, has_media, has_brightness, has_tray);
-        self.target_panel_w = w;
-        self.target_panel_h = h;
+        let (w, h) = flyout_dimensions(
+            &self.mode,
+            has_media,
+            has_brightness,
+            self.tray_expanded,
+            self.power_expanded,
+        );
 
-        let (weld, px_x, px_y, px_w, px_h) =
+        let (weld, actual_w, px_x, px_y, px_w, px_h) =
             self.compute_weld_and_rect(&self.mode, w, h, at_cursor, window.scale_factor() as f64);
         self.weld_style = weld;
+        self.target_panel_w = actual_w;
+        self.target_panel_h = h;
+        (self.on_dock_fusion)(
+            if weld == WeldStyle::WeldedMonolith {
+                Some(actual_w)
+            } else {
+                None
+            },
+            cx,
+        );
+        (self.on_active_panel_changed)(
+            match &self.mode {
+                FlyoutMode::ControlCenter => Some(ActiveDockPanel::ControlCenter),
+                FlyoutMode::Calendar => Some(ActiveDockPanel::Calendar),
+                _ => None,
+            },
+            cx,
+        );
         let win_handle = window.window_handle();
         let focus = self.focus_handle.clone();
         let target_open_seq = self.open_seq;
@@ -644,13 +714,18 @@ impl FlyoutView {
                     .overview
                     .as_ref()
                     .is_some_and(|o| o.brightness.supported);
-                let has_tray = !flyout.tray_items.is_empty();
-                let (w, h) = flyout_dimensions(&flyout.mode, has_media, has_brightness, has_tray);
-                flyout.target_panel_w = w;
-                flyout.target_panel_h = h;
-                let (weld, x, y, pw, ph) =
+                let (w, h) = flyout_dimensions(
+                    &flyout.mode,
+                    has_media,
+                    has_brightness,
+                    flyout.tray_expanded,
+                    flyout.power_expanded,
+                );
+                let (weld, actual_w, x, y, pw, ph) =
                     flyout.compute_weld_and_rect(&flyout.mode, w, h, false, scale);
                 flyout.weld_style = weld;
+                flyout.target_panel_w = actual_w;
+                flyout.target_panel_h = h;
                 next_rect = Some((x, y, pw, ph));
                 cx.notify();
             });
@@ -720,6 +795,42 @@ impl FlyoutView {
         }
     }
 
+    fn sync_cc_height_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scale = window.scale_factor() as f64;
+        let has_media = self.media.as_ref().is_some_and(|m| m.available);
+        let has_brightness = self
+            .overview
+            .as_ref()
+            .is_some_and(|o| o.brightness.supported);
+        let (w, h) = flyout_dimensions(
+            &self.mode,
+            has_media,
+            has_brightness,
+            self.tray_expanded,
+            self.power_expanded,
+        );
+        let (weld, actual_w, px_x, px_y, px_w, px_h) =
+            self.compute_weld_and_rect(&self.mode, w, h, false, scale);
+        self.weld_style = weld;
+        self.target_panel_w = actual_w;
+        self.target_panel_h = h;
+        let win_handle = window.window_handle();
+        let seq = self.open_seq;
+        cx.spawn(async move |this, cx| {
+            let still_open = this
+                .update(cx, |f, _| f.open_seq == seq && is_flyout_visible() && !f.closing)
+                .unwrap_or(false);
+            if !still_open {
+                return;
+            }
+            move_resize_flyout_hwnd(px_x, px_y, px_w, px_h);
+            let _ = win_handle.update(cx, |_, window, _| {
+                window.refresh();
+            });
+        })
+        .detach();
+    }
+
     fn render_control_center(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let wifi_on = self
             .overview
@@ -741,17 +852,28 @@ impl FlyoutView {
                 }
             })
             .unwrap_or_else(|| "Rede".to_string());
+        let net_rx = self
+            .network
+            .as_ref()
+            .map(|n| format_net_speed(n.rx_bytes_per_sec))
+            .unwrap_or_else(|| "0 B/s".to_string());
 
         let bt_on = self
             .overview
             .as_ref()
             .is_some_and(|o| o.bluetooth.enabled);
+        let bt_avail = self
+            .overview
+            .as_ref()
+            .is_some_and(|o| o.bluetooth.available);
         let bt_count = self
             .overview
             .as_ref()
             .map(|o| o.bluetooth.devices.iter().filter(|d| d.connected).count())
             .unwrap_or(0);
-        let bt_label = if bt_count > 0 {
+        let bt_label = if !bt_avail && !bt_on {
+            "Indisponível".to_string()
+        } else if bt_count > 0 {
             format!("{} conectado(s)", bt_count)
         } else if bt_on {
             "Ativado".to_string()
@@ -762,14 +884,9 @@ impl FlyoutView {
         let vol = self
             .audio
             .as_ref()
-            .map(|a| (a.master_volume * 100.0).round() as i32)
+            .map(|a| (a.master_volume * 100.0).round().clamp(0.0, 100.0) as i32)
             .unwrap_or(50);
         let muted = self.audio.as_ref().is_some_and(|a| a.master_muted);
-        let device_name = self
-            .audio
-            .as_ref()
-            .map(|a| truncate_str(&a.default_device_name, 26))
-            .unwrap_or_else(|| "Saída padrão".to_string());
         let devices = self
             .audio
             .as_ref()
@@ -785,261 +902,411 @@ impl FlyoutView {
         let media = self.media.as_ref().filter(|m| m.available).cloned();
         let media_thumb = self.media_thumb.clone();
         let tray_items = self.tray_items.clone();
+        let tray_count = tray_items.len();
+        let tray_expanded = self.tray_expanded;
+        let power_expanded = self.power_expanded;
         let telemetry = self.overview.as_ref().map(|o| o.telemetry.clone());
         let battery = self.overview.as_ref().map(|o| o.battery.clone());
-        let is_docked = self.cfg.mode == BarMode::Docked;
+
+        let vol_icon = if muted || vol == 0 {
+            "icons/speaker-slash.svg"
+        } else if vol < 45 {
+            "icons/speaker-low.svg"
+        } else {
+            "icons/speaker-high.svg"
+        };
+        let vol_pct = if muted { 0.0 } else { (vol as f32) / 100.0 };
 
         div()
             .flex()
             .flex_col()
             .size_full()
-            .gap(px(8.0))
-            // Quick toggles row
+            .gap(px(12.0))
+            // 1) Wi-Fi & Bluetooth Rounded Tiles (exact Print 1!)
             .child(
                 div()
                     .flex()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .child(
                         div()
                             .id("cc-wifi")
                             .flex_1()
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .rounded(px(12.0))
-                            .bg(if wifi_on { rgb(0x16202a) } else { rgb(0x111114) })
-                            .hover(|s| s.bg(if wifi_on { rgb(0x1c2b3a) } else { rgb(0x18181b) }))
+                            .h(px(62.0))
+                            .px(px(14.0))
+                            .rounded(px(16.0))
+                            .bg(if wifi_on { rgb(0xf4f4f5) } else { rgb(0x0c0c10) })
+                            .border_1()
+                            .border_color(if wifi_on { rgb(0xf4f4f5) } else { rgb(0x18181f) })
+                            .hover(|s| {
+                                s.bg(if wifi_on { rgb(0xffffff) } else { rgb(0x131318) })
+                            })
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
                             .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.run_bg_and_refresh_cc(|| {
-                                    let _ = system::toggle_radio("wifi");
-                                }, window, cx);
+                                this.run_bg_and_refresh_cc(
+                                    || {
+                                        let _ = system::toggle_radio("wifi");
+                                    },
+                                    window,
+                                    cx,
+                                );
                             }))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if wifi_on { rgb(0x7dd3fc) } else { rgb(0xd4d4d8) })
-                                    .child("Wi-Fi"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(11.0))
+                                    .min_w(px(0.0))
+                                    .child(ph_icon(
+                                        if wifi_on {
+                                            "icons/wifi-high.svg"
+                                        } else {
+                                            "icons/wifi-slash.svg"
+                                        },
+                                        19.0,
+                                        if wifi_on { 0x050507 } else { 0xa1a1aa },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if wifi_on {
+                                                        rgb(0x050507)
+                                                    } else {
+                                                        rgb(0xf4f4f5)
+                                                    })
+                                                    .child("Wi-Fi"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if wifi_on {
+                                                        rgb(0x52525b)
+                                                    } else {
+                                                        rgb(0x71717a)
+                                                    })
+                                                    .child(net_label),
+                                            ),
+                                    ),
                             )
-                            .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(net_label)),
+                            .child(ph_icon(
+                                "icons/caret-down.svg",
+                                13.0,
+                                if wifi_on { 0x52525b } else { 0x52525b },
+                            )),
                     )
                     .child(
                         div()
                             .id("cc-bt")
                             .flex_1()
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .rounded(px(12.0))
-                            .bg(if bt_on { rgb(0x16202a) } else { rgb(0x111114) })
-                            .hover(|s| s.bg(if bt_on { rgb(0x1c2b3a) } else { rgb(0x18181b) }))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.run_bg_and_refresh_cc(|| {
-                                    let _ = system::toggle_radio("bluetooth");
-                                }, window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if bt_on { rgb(0x7dd3fc) } else { rgb(0xd4d4d8) })
-                                    .child("Bluetooth"),
-                            )
-                            .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(bt_label)),
-                    )
-                    .child(
-                        div()
-                            .id("cc-mode")
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .rounded(px(12.0))
-                            .bg(rgb(0x111114))
-                            .hover(|s| s.bg(rgb(0x18181b)))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                let mut next = this.cfg.clone();
-                                next.mode = if next.mode == BarMode::Docked {
-                                    BarMode::Pill
-                                } else {
-                                    BarMode::Docked
-                                };
-                                apply_native_shell(&next, dock_hwnd_val());
-                                this.commit_config(next, cx);
-                                hide_flyout_hwnd();
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf4f4f5))
-                                    .child(if is_docked { "Docked" } else { "Pill" }),
-                            )
-                            .child(div().text_xs().text_color(rgb(0x71717a)).child("Modo")),
-                    ),
-            )
-            // Audio volume & device switcher
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(12.0))
-                    .bg(rgb(0x0c0c0f))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
+                            .h(px(62.0))
+                            .px(px(14.0))
+                            .rounded(px(16.0))
+                            .bg(if bt_on { rgb(0xf4f4f5) } else { rgb(0x0c0c10) })
+                            .border_1()
+                            .border_color(if bt_on { rgb(0xf4f4f5) } else { rgb(0x18181f) })
+                            .hover(|s| s.bg(if bt_on { rgb(0xffffff) } else { rgb(0x131318) }))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .id("cc-audio-dev")
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xd4d4d8))
-                                    .hover(|s| s.text_color(rgb(0xffffff)))
-                                    .on_click(cx.listener(move |this, _ev, window, cx| {
-                                        if devices.len() > 1 {
-                                            let cur = devices
-                                                .iter()
-                                                .position(|d| d.is_default)
-                                                .unwrap_or(0);
-                                            let next_id = devices[(cur + 1) % devices.len()].id.clone();
-                                            this.run_bg_and_refresh_cc(move || {
-                                                let _ = audio::set_default_audio_device(&next_id);
-                                            }, window, cx);
-                                        }
-                                    }))
-                                    .child(device_name),
-                            )
+                            .gap(px(8.0))
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.run_bg_and_refresh_cc(
+                                    || {
+                                        let _ = system::toggle_radio("bluetooth");
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(11.0))
+                                    .min_w(px(0.0))
+                                    .child(ph_icon(
+                                        if bt_on {
+                                            "icons/bluetooth.svg"
+                                        } else {
+                                            "icons/bluetooth-slash.svg"
+                                        },
+                                        19.0,
+                                        if bt_on { 0x050507 } else { 0xa1a1aa },
+                                    ))
                                     .child(
                                         div()
-                                            .id("cc-mute")
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(6.0))
-                                            .bg(if muted { rgb(0x3f1d24) } else { rgb(0x18181b) })
-                                            .text_xs()
-                                            .text_color(if muted { rgb(0xfca5a5) } else { rgb(0xa1a1aa) })
-                                            .on_click(cx.listener(move |this, _ev, window, cx| {
-                                                this.run_bg_and_refresh_cc(move || {
-                                                    let _ = audio::set_master_mute(!muted);
-                                                }, window, cx);
-                                            }))
-                                            .child(if muted { "Mudo" } else { "Som" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf4f4f5))
-                                            .child(format!("{}%", vol)),
+                                            .flex()
+                                            .flex_col()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if bt_on {
+                                                        rgb(0x050507)
+                                                    } else {
+                                                        rgb(0xf4f4f5)
+                                                    })
+                                                    .child("Bluetooth"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if bt_on {
+                                                        rgb(0x52525b)
+                                                    } else {
+                                                        rgb(0x71717a)
+                                                    })
+                                                    .child(bt_label),
+                                            ),
                                     ),
-                            ),
-                    )
-                    // Interactive 10-step volume bar
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .children((1..=10).map(|step| {
-                                let target = step * 10;
-                                let active = !muted && vol >= target - 4;
-                                div()
-                                    .id(("vol-step", step as usize))
-                                    .flex_1()
-                                    .h(px(8.0))
-                                    .rounded(px(4.0))
-                                    .bg(if active { rgb(0xf4f4f5) } else { rgb(0x27272a) })
-                                    .hover(|s| s.bg(rgb(0x7dd3fc)))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        let v = (target as f32) / 100.0;
-                                        if let Some(a) = &mut this.audio {
-                                            a.master_volume = v;
-                                            a.master_muted = false;
-                                        }
-                                        std::thread::spawn(move || {
-                                            let _ = audio::set_master_mute(false);
-                                            let _ = audio::set_master_volume(v);
-                                        });
-                                        cx.notify();
-                                    }))
-                            })),
+                            )
+                            .child(ph_icon("icons/caret-down.svg", 13.0, 0x52525b)),
                     ),
             )
-            // Brightness (if supported)
+            // 2) Minimalist Volume Slider (exact Print 1: icon + thin track + white thumb + % + output icon)
+            .child(
+                div()
+                    .h(px(26.0))
+                    .px(px(2.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .id("cc-mute")
+                            .size(px(24.0))
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(rgb(0x16161b)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.run_bg_and_refresh_cc(
+                                    move || {
+                                        let _ = audio::set_master_mute(!muted);
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(ph_icon(
+                                vol_icon,
+                                17.0,
+                                if muted { 0x71717a } else { 0xd4d4d8 },
+                            )),
+                    )
+                    .child({
+                        let track_w = 216.0_f32;
+                        let fill_w = (track_w * vol_pct).clamp(0.0, track_w);
+                        let thumb_left = (fill_w - 7.0).clamp(0.0, track_w - 14.0);
+                        div()
+                            .relative()
+                            .w(px(track_w))
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            // Background thin track
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(5.0))
+                                    .rounded(px(99.0))
+                                    .bg(rgb(0x1d1d22))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(px(fill_w))
+                                            .rounded(px(99.0))
+                                            .bg(rgb(0x3f3f46)),
+                                    ),
+                            )
+                            // White circular thumb
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(thumb_left))
+                                    .size(px(14.0))
+                                    .rounded(px(99.0))
+                                    .bg(rgb(0xffffff))
+                                    .border_2()
+                                    .border_color(rgb(0x000000)),
+                            )
+                            // 20 invisible fine-grain hit segments (5% steps)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .children((1..=20).map(|step| {
+                                        let target = step * 5;
+                                        div()
+                                            .id(("vol-step", step as usize))
+                                            .flex_1()
+                                            .h_full()
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                let v = (target as f32) / 100.0;
+                                                if let Some(a) = &mut this.audio {
+                                                    a.master_volume = v;
+                                                    a.master_muted = false;
+                                                }
+                                                std::thread::spawn(move || {
+                                                    let _ = audio::set_master_mute(false);
+                                                    let _ = audio::set_master_volume(v);
+                                                });
+                                                cx.notify();
+                                            }))
+                                    })),
+                            )
+                    })
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .flex()
+                            .justify_end()
+                            .font_family(FONT_DISPLAY)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xe4e4e7))
+                            .child(format!("{}%", vol)),
+                    )
+                    .child(
+                        div()
+                            .id("cc-audio-dev")
+                            .size(px(24.0))
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(rgb(0x16161b)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                if devices.len() > 1 {
+                                    let cur = devices
+                                        .iter()
+                                        .position(|d| d.is_default)
+                                        .unwrap_or(0);
+                                    let next_id = devices[(cur + 1) % devices.len()].id.clone();
+                                    this.run_bg_and_refresh_cc(
+                                        move || {
+                                            let _ = audio::set_default_audio_device(&next_id);
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(ph_icon("icons/headphones.svg", 16.0, 0x71717a)),
+                    ),
+            )
+            // 3) Minimalist Brightness Slider (if supported, exact Print 1!)
             .when_some(brightness, |d, level| {
+                let bri_pct = (level as f32 / 100.0).clamp(0.0, 1.0);
+                let track_w = 216.0_f32;
+                let fill_w = (track_w * bri_pct).clamp(0.0, track_w);
+                let thumb_left = (fill_w - 7.0).clamp(0.0, track_w - 14.0);
+                d.child(
+                    div()
+                        .h(px(26.0))
+                        .px(px(2.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .size(px(24.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(ph_icon("icons/sun.svg", 17.0, 0xd4d4d8)),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .w(px(track_w))
+                                .h(px(20.0))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(5.0))
+                                        .rounded(px(99.0))
+                                        .bg(rgb(0x1d1d22))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(px(fill_w))
+                                                .rounded(px(99.0))
+                                                .bg(rgb(0x3f3f46)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(thumb_left))
+                                        .size(px(14.0))
+                                        .rounded(px(99.0))
+                                        .bg(rgb(0xffffff))
+                                        .border_2()
+                                        .border_color(rgb(0x000000)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .children((1..=20).map(|step| {
+                                            let target = (step * 5) as u8;
+                                            div()
+                                                .id(("bri-step", step as usize))
+                                                .flex_1()
+                                                .h_full()
+                                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                    if let Some(ov) = &mut this.overview {
+                                                        ov.brightness.level = target;
+                                                    }
+                                                    std::thread::spawn(move || {
+                                                        let _ = system::set_brightness(target);
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(34.0))
+                                .flex()
+                                .justify_end()
+                                .font_family(FONT_DISPLAY)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xe4e4e7))
+                                .child(format!("{}%", level)),
+                        )
+                        .child(div().size(px(24.0))),
+                )
+            })
+            // 4) Compact Media Player (if active)
+            .when_some(media, |d, m| {
                 d.child(
                     div()
                         .px(px(12.0))
                         .py(px(8.0))
                         .rounded(px(12.0))
-                        .bg(rgb(0x0c0c0f))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_xs().text_color(rgb(0xd4d4d8)).child("Brilho"))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(format!("{}%", level)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .children((1..=10).map(|step| {
-                                    let target = (step * 10) as u8;
-                                    let active = level >= target.saturating_sub(4);
-                                    div()
-                                        .id(("bri-step", step as usize))
-                                        .flex_1()
-                                        .h(px(7.0))
-                                        .rounded(px(4.0))
-                                        .bg(if active { rgb(0xfde68a) } else { rgb(0x27272a) })
-                                        .hover(|s| s.bg(rgb(0xfef08a)))
-                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                            if let Some(ov) = &mut this.overview {
-                                                ov.brightness.level = target;
-                                            }
-                                            std::thread::spawn(move || {
-                                                let _ = system::set_brightness(target);
-                                            });
-                                            cx.notify();
-                                        }))
-                                })),
-                        ),
-                )
-            })
-            // Media Player (if active)
-            .when_some(media, |d, m| {
-                d.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .rounded(px(12.0))
-                        .bg(rgb(0x0c0c0f))
+                        .bg(rgb(0x0c0c10))
+                        .border_1()
+                        .border_color(rgb(0x18181f))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1049,26 +1316,27 @@ impl FlyoutView {
                                 .flex()
                                 .items_center()
                                 .gap(px(10.0))
+                                .min_w(px(0.0))
                                 .when_some(media_thumb, |inner, thumb| {
-                                    inner.child(img(thumb).size(px(38.0)).rounded(px(8.0)))
+                                    inner.child(img(thumb).size(px(34.0)).rounded(px(7.0)))
                                 })
                                 .child(
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
+                                        .min_w(px(0.0))
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0xfafafa))
-                                                .child(truncate_str(&m.title, 24)),
+                                                .child(truncate_str(&m.title, 22)),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(rgb(0x71717a))
-                                                .child(truncate_str(&m.artist, 24)),
+                                                .child(truncate_str(&m.artist, 22)),
                                         ),
                                 ),
                         )
@@ -1082,70 +1350,142 @@ impl FlyoutView {
                                         .id("med-prev")
                                         .size(px(26.0))
                                         .rounded(px(8.0))
-                                        .bg(rgb(0x18181b))
-                                        .hover(|s| s.bg(rgb(0x27272a)))
+                                        .hover(|s| s.bg(rgb(0x18181f)))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_xs()
                                         .on_click(cx.listener(|this, _ev, window, cx| {
-                                            this.run_bg_and_refresh_cc(|| {
-                                                let _ = media::media_command("previous");
-                                            }, window, cx);
+                                            this.run_bg_and_refresh_cc(
+                                                || {
+                                                    let _ = media::media_command("previous");
+                                                },
+                                                window,
+                                                cx,
+                                            );
                                         }))
-                                        .child("⏮"),
+                                        .child(ph_icon("icons/skip-back.svg", 13.0, 0xd4d4d8)),
                                 )
                                 .child(
                                     div()
                                         .id("med-play")
                                         .size(px(28.0))
-                                        .rounded(px(8.0))
-                                        .bg(rgb(0x27272a))
-                                        .hover(|s| s.bg(rgb(0x3f3f46)))
+                                        .rounded(px(99.0))
+                                        .bg(rgb(0xf4f4f5))
+                                        .hover(|s| s.bg(rgb(0xffffff)))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_xs()
                                         .on_click(cx.listener(|this, _ev, window, cx| {
-                                            this.run_bg_and_refresh_cc(|| {
-                                                let _ = media::media_command("play_pause");
-                                            }, window, cx);
+                                            this.run_bg_and_refresh_cc(
+                                                || {
+                                                    let _ = media::media_command("play_pause");
+                                                },
+                                                window,
+                                                cx,
+                                            );
                                         }))
-                                        .child(if m.is_playing { "⏸" } else { "▶" }),
+                                        .child(ph_icon(
+                                            if m.is_playing {
+                                                "icons/pause.svg"
+                                            } else {
+                                                "icons/play.svg"
+                                            },
+                                            13.0,
+                                            0x050507,
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .id("med-next")
                                         .size(px(26.0))
                                         .rounded(px(8.0))
-                                        .bg(rgb(0x18181b))
-                                        .hover(|s| s.bg(rgb(0x27272a)))
+                                        .hover(|s| s.bg(rgb(0x18181f)))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_xs()
                                         .on_click(cx.listener(|this, _ev, window, cx| {
-                                            this.run_bg_and_refresh_cc(|| {
-                                                let _ = media::media_command("next");
-                                            }, window, cx);
+                                            this.run_bg_and_refresh_cc(
+                                                || {
+                                                    let _ = media::media_command("next");
+                                                },
+                                                window,
+                                                cx,
+                                            );
                                         }))
-                                        .child("⏭"),
+                                        .child(ph_icon("icons/skip-forward.svg", 13.0, 0xd4d4d8)),
                                 ),
                         ),
                 )
             })
-            // Systray items strip (if any)
-            .when(!tray_items.is_empty(), |d| {
+            // 5) Minimalist Inline Telemetry Row (exact Print 1: CPU / RAM / Net / Battery!)
+            .child(
+                div()
+                    .px(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .font_family(FONT_DISPLAY)
+                    .text_color(rgb(0xe4e4e7))
+                    .when_some(telemetry, |d, t| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(ph_icon("icons/cpu.svg", 14.0, 0x71717a))
+                                .child(format!("{}%", t.cpu_percent)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(ph_icon("icons/memory.svg", 14.0, 0x71717a))
+                                .child(format!("{:.1}G", t.mem_used_gb)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(ph_icon("icons/arrow-down.svg", 13.0, 0x71717a))
+                            .child(net_rx),
+                    )
+                    .when_some(battery.filter(|b| b.has_battery), |d, b| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(ph_icon(
+                                    if b.is_charging {
+                                        "icons/battery-charging.svg"
+                                    } else {
+                                        "icons/battery-high.svg"
+                                    },
+                                    15.0,
+                                    0x71717a,
+                                ))
+                                .child(format!("{}%", b.percent)),
+                        )
+                    }),
+            )
+            // 6) Expandable Hidden Systray Icons Strip (toggled by `^ N` in footer!)
+            .when(tray_expanded && !tray_items.is_empty(), |d| {
                 d.child(
                     div()
-                        .px(px(10.0))
-                        .py(px(8.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
                         .rounded(px(12.0))
-                        .bg(rgb(0x0c0c0f))
+                        .bg(rgb(0x0c0c10))
+                        .border_1()
+                        .border_color(rgb(0x18181f))
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .children(tray_items.into_iter().take(8).enumerate().map(|(idx, item)| {
+                        .children(tray_items.into_iter().take(9).enumerate().map(|(idx, item)| {
                             let icon = self.tray_icons.get(&item.id).cloned();
                             let initial: String = item
                                 .name
@@ -1162,8 +1502,8 @@ impl FlyoutView {
                                 .id(("tray-item", idx))
                                 .size(px(30.0))
                                 .rounded(px(8.0))
-                                .bg(rgb(0x18181b))
-                                .hover(|s| s.bg(rgb(0x27272a)))
+                                .bg(rgb(0x14141a))
+                                .hover(|s| s.bg(rgb(0x22222a)))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1178,6 +1518,8 @@ impl FlyoutView {
                                                 .unwrap_or(false)
                                             {
                                                 hide_flyout_hwnd();
+                                                (this.on_active_panel_changed)(None, cx);
+                                                (this.on_dock_fusion)(None, cx);
                                                 cx.notify();
                                                 return;
                                             }
@@ -1185,8 +1527,10 @@ impl FlyoutView {
                                         this.open_mode(FlyoutMode::TrayMenu(item_c), true, window, cx);
                                     }),
                                 )
-                                .on_click(cx.listener(move |_this, _ev, _w, _cx| {
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     hide_flyout_hwnd();
+                                    (this.on_active_panel_changed)(None, cx);
+                                    (this.on_dock_fusion)(None, cx);
                                     let id_c = item_id.clone();
                                     let exe_c = exe.clone();
                                     std::thread::spawn(move || {
@@ -1207,32 +1551,288 @@ impl FlyoutView {
                         })),
                 )
             })
-            // Telemetry & Quick Power Footer
+            // 7) Expandable Power Actions Strip (toggled by Power icon in footer!)
+            .when(power_expanded, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("pwr-lock")
+                                .flex_1()
+                                .py(px(7.0))
+                                .rounded(px(10.0))
+                                .bg(rgb(0x111116))
+                                .hover(|s| s.bg(rgb(0x1d1d25)))
+                                .flex()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(0xe4e4e7))
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.dismiss_animated(cx);
+                                    let _ = system::power_action("lock");
+                                }))
+                                .child("Bloquear"),
+                        )
+                        .child(
+                            div()
+                                .id("pwr-sleep")
+                                .flex_1()
+                                .py(px(7.0))
+                                .rounded(px(10.0))
+                                .bg(rgb(0x111116))
+                                .hover(|s| s.bg(rgb(0x1d1d25)))
+                                .flex()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(0xe4e4e7))
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.dismiss_animated(cx);
+                                    let _ = system::power_action("sleep");
+                                }))
+                                .child("Suspender"),
+                        )
+                        .child(
+                            div()
+                                .id("pwr-restart")
+                                .flex_1()
+                                .py(px(7.0))
+                                .rounded(px(10.0))
+                                .bg(rgb(0x111116))
+                                .hover(|s| s.bg(rgb(0x1d1d25)))
+                                .flex()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(0xe4e4e7))
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.dismiss_animated(cx);
+                                    let _ = system::power_action("restart");
+                                }))
+                                .child("Reiniciar"),
+                        )
+                        .child(
+                            div()
+                                .id("pwr-shutdown")
+                                .flex_1()
+                                .py(px(7.0))
+                                .rounded(px(10.0))
+                                .bg(rgb(0x1c1114))
+                                .hover(|s| s.bg(rgb(0x3f1d24)))
+                                .flex()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(0xfca5a5))
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.dismiss_animated(cx);
+                                    let _ = system::power_action("shutdown");
+                                }))
+                                .child("Desligar"),
+                        ),
+                )
+            })
+            // 8) Clean Footer (exact Print 1: `^ 7` on left, sliders + power + X on right!)
             .child(
                 div()
                     .mt_auto()
+                    .px(px(2.0))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(6.0))
+                    .child(if tray_count > 0 {
+                        div()
+                            .id("cc-tray-toggle")
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded(px(8.0))
+                            .hover(|s| s.bg(rgb(0x16161b)))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.tray_expanded = !this.tray_expanded;
+                                this.sync_cc_height_async(window, cx);
+                                cx.notify();
+                            }))
+                            .child(ph_icon(
+                                if tray_expanded {
+                                    "icons/caret-down.svg"
+                                } else {
+                                    "icons/caret-up.svg"
+                                },
+                                13.0,
+                                0xa1a1aa,
+                            ))
+                            .child(
+                                div()
+                                    .font_family(FONT_DISPLAY)
+                                    .text_xs()
+                                    .text_color(rgb(0xa1a1aa))
+                                    .child(tray_count.to_string()),
+                            )
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
-                            .text_xs()
-                            .text_color(rgb(0x71717a))
-                            .when_some(telemetry, |d, t| {
-                                d.child(format!("CPU {}%", t.cpu_percent))
-                                    .child(format!("RAM {:.1}/{:.0}GB", t.mem_used_gb, t.mem_total_gb))
-                            })
-                            .when_some(battery.filter(|b| b.has_battery), |d, b| {
-                                d.child(format!(
-                                    "{}{}%",
-                                    if b.is_charging { "⚡" } else { "🔋" },
-                                    b.percent
-                                ))
-                            }),
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("cc-open-settings")
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
+                                    .hover(|s| s.bg(rgb(0x16161b)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.dismiss_animated(cx);
+                                        (this.on_open_settings)(cx);
+                                    }))
+                                    .child(ph_icon("icons/sliders.svg", 16.0, 0xa1a1aa)),
+                            )
+                            .child(
+                                div()
+                                    .id("cc-power-toggle")
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
+                                    .bg(if power_expanded {
+                                        rgb(0x1d1d24)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x16161b)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.power_expanded = !this.power_expanded;
+                                        this.sync_cc_height_async(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(ph_icon(
+                                        "icons/power.svg",
+                                        16.0,
+                                        if power_expanded { 0xffffff } else { 0xa1a1aa },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("cc-close")
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
+                                    .hover(|s| s.bg(rgb(0x16161b)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.dismiss_animated(cx);
+                                    }))
+                                    .child(ph_icon("icons/x.svg", 15.0, 0xa1a1aa)),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_calendar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let st = unsafe { GetLocalTime() };
+        let cur_year = st.wYear as i32;
+        let cur_month = st.wMonth as i32;
+        let today = st.wDay;
+
+        // Offset month navigation (< / >)
+        let total_months = cur_year * 12 + (cur_month - 1) + self.cal_month_offset;
+        let year = total_months.div_euclid(12);
+        let month = (total_months.rem_euclid(12) + 1) as u16;
+        let is_current_month = year == cur_year && month == st.wMonth;
+
+        let prev_total = total_months - 1;
+        let prev_year = prev_total.div_euclid(12);
+        let prev_month = (prev_total.rem_euclid(12) + 1) as u16;
+        let prev_days = days_in_month(prev_year, prev_month);
+
+        let start_dow = first_weekday_of_month(year, month) as usize;
+        let total_days = days_in_month(year, month);
+
+        // Full 6-week (42 cells) grid with dimmed overflow days from prev/next months (exact Print 2!)
+        let mut cells: Vec<(u16, bool)> = Vec::with_capacity(42);
+        for i in 0..start_dow {
+            let d = prev_days - (start_dow as u16 - 1 - i as u16);
+            cells.push((d, false));
+        }
+        for d in 1..=total_days {
+            cells.push((d, true));
+        }
+        let mut next_d = 1_u16;
+        while cells.len() < 42 {
+            cells.push((next_d, false));
+            next_d += 1;
+        }
+
+        let weeks: Vec<Vec<(u16, bool)>> = cells.chunks(7).map(|c| c.to_vec()).collect();
+        let notifs = self.notifications.items.clone();
+        let notif_count = notifs.len();
+        let cur_month_lower = month_name_pt(st.wMonth).to_lowercase();
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap(px(12.0))
+            // 1) Giant Rubik Bold HH:MM:SS clock + Weekday / Date right-aligned (exact Print 2!)
+            .child(
+                div()
+                    .px(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_family(FONT_DISPLAY)
+                            .text_size(px(28.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xffffff))
+                            .child(format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf4f4f5))
+                                    .child(weekday_name_pt(st.wDayOfWeek)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x71717a))
+                                    .child(format!("{} de {}", today, cur_month_lower)),
+                            ),
+                    ),
+            )
+            // 2) Month header + < / > carets
+            .child(
+                div()
+                    .px(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_family(FONT_DISPLAY)
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xfafafa))
+                            .child(format!("{} {}", month_name_pt(month), year)),
                     )
                     .child(
                         div()
@@ -1241,194 +1841,181 @@ impl FlyoutView {
                             .gap(px(4.0))
                             .child(
                                 div()
-                                    .id("pwr-lock")
-                                    .px(px(7.0))
-                                    .py(px(4.0))
+                                    .id("cal-prev")
+                                    .size(px(24.0))
                                     .rounded(px(7.0))
-                                    .bg(rgb(0x18181b))
-                                    .hover(|s| s.bg(rgb(0x27272a)))
-                                    .text_xs()
-                                    .on_click(|_ev, _w, _cx| {
-                                        hide_flyout_hwnd();
-                                        let _ = system::power_action("lock");
-                                    })
-                                    .child("Bloquear"),
+                                    .hover(|s| s.bg(rgb(0x16161b)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.cal_month_offset -= 1;
+                                        cx.notify();
+                                    }))
+                                    .child(ph_icon("icons/caret-left.svg", 14.0, 0xa1a1aa)),
                             )
                             .child(
                                 div()
-                                    .id("pwr-sleep")
-                                    .px(px(7.0))
-                                    .py(px(4.0))
+                                    .id("cal-next")
+                                    .size(px(24.0))
                                     .rounded(px(7.0))
-                                    .bg(rgb(0x18181b))
-                                    .hover(|s| s.bg(rgb(0x27272a)))
-                                    .text_xs()
-                                    .on_click(|_ev, _w, _cx| {
-                                        hide_flyout_hwnd();
-                                        let _ = system::power_action("sleep");
-                                    })
-                                    .child("Suspender"),
+                                    .hover(|s| s.bg(rgb(0x16161b)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.cal_month_offset += 1;
+                                        cx.notify();
+                                    }))
+                                    .child(ph_icon("icons/caret-right.svg", 14.0, 0xa1a1aa)),
                             ),
                     ),
             )
-    }
-
-    fn render_calendar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let st = unsafe { GetLocalTime() };
-        let year = st.wYear as i32;
-        let month = st.wMonth;
-        let today = st.wDay;
-        let start_dow = first_weekday_of_month(year, month) as usize;
-        let total_days = days_in_month(year, month);
-
-        let mut cells: Vec<Option<u16>> = Vec::with_capacity(42);
-        for _ in 0..start_dow {
-            cells.push(None);
-        }
-        for d in 1..=total_days {
-            cells.push(Some(d));
-        }
-        while cells.len() % 7 != 0 {
-            cells.push(None);
-        }
-
-        let weeks: Vec<Vec<Option<u16>>> = cells.chunks(7).map(|c| c.to_vec()).collect();
-        let notifs = self.notifications.items.clone();
-
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .gap(px(10.0))
-            // Header
+            // 3) Transparent 6-week Calendar Grid floating cleanly over Abyss dot-matrix (exact Print 2!)
             .child(
                 div()
-                    .flex()
-                    .items_baseline()
-                    .justify_between()
-                    .px(px(4.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xfafafa))
-                                    .child(format!("{} {}", month_name_pt(month), year)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x71717a))
-                                    .child(format!("{}, {} de {}", weekday_name_pt(st.wDayOfWeek), today, month_name_pt(month))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xf4f4f5))
-                            .child(format!("{:02}:{:02}", st.wHour, st.wMinute)),
-                    ),
-            )
-            // Calendar grid
-            .child(
-                div()
-                    .px(px(8.0))
-                    .py(px(8.0))
-                    .rounded(px(12.0))
-                    .bg(rgb(0x0c0c0f))
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
                     .child(
                         div()
                             .flex()
+                            .pb(px(2.0))
                             .children(["D", "S", "T", "Q", "Q", "S", "S"].into_iter().map(|lbl| {
                                 div()
                                     .flex_1()
                                     .flex()
                                     .justify_center()
                                     .text_xs()
-                                    .text_color(rgb(0x52525b))
+                                    .text_color(rgb(0x71717a))
                                     .child(lbl)
                             })),
                     )
                     .children(weeks.into_iter().map(|week| {
-                        div().flex().children(week.into_iter().map(|day_opt| {
-                            let is_today = day_opt == Some(today);
+                        div().flex().children(week.into_iter().map(|(day, in_month)| {
+                            let is_today = is_current_month && in_month && day == today;
                             div()
                                 .flex_1()
-                                .h(px(24.0))
+                                .h(px(30.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(7.0))
-                                .bg(if is_today {
-                                    rgb(0xf4f4f5)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .text_xs()
-                                .font_weight(if is_today {
-                                    FontWeight::BOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_today {
-                                    rgb(0x050507)
-                                } else {
-                                    rgb(0xd4d4d8)
-                                })
                                 .child(
-                                    day_opt
-                                        .map(|d| SharedString::from(d.to_string()))
-                                        .unwrap_or_else(|| SharedString::from("")),
+                                    div()
+                                        .size(px(28.0))
+                                        .rounded(px(99.0))
+                                        .bg(if is_today {
+                                            rgb(0xffffff)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .font_family(FONT_DISPLAY)
+                                        .text_xs()
+                                        .font_weight(if is_today {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_today {
+                                            rgb(0x000000)
+                                        } else if in_month {
+                                            rgb(0xe4e4e7)
+                                        } else {
+                                            rgb(0x3f3f46)
+                                        })
+                                        .child(day.to_string()),
                                 )
                         }))
                     })),
             )
-            // Notifications section
+            // 4) Notifications Section (exact Print 2: title + count on left, 3 Phosphor icons on right!)
             .child(
                 div()
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
                         div()
+                            .px(px(2.0))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .px(px(4.0))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xa1a1aa))
-                                    .child(format!("Notificações ({})", notifs.len())),
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_DISPLAY)
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xfafafa))
+                                            .child("Notificações"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_DISPLAY)
+                                            .text_xs()
+                                            .text_color(rgb(0x71717a))
+                                            .child(notif_count.to_string()),
+                                    ),
                             )
-                            .when(!notifs.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .id("notif-clear")
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgb(0x18181b))
-                                        .hover(|s| s.bg(rgb(0x27272a)))
-                                        .text_xs()
-                                        .text_color(rgb(0xa1a1aa))
-                                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                                            notifications::clear_all_notifications();
-                                            this.notifications.items.clear();
-                                            cx.notify();
-                                        }))
-                                        .child("Limpar"),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .size(px(24.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(ph_icon("icons/bell.svg", 15.0, 0x71717a)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("notif-clear")
+                                            .size(px(24.0))
+                                            .rounded(px(7.0))
+                                            .hover(|s| s.bg(rgb(0x16161b)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                notifications::clear_all_notifications();
+                                                this.notifications.items.clear();
+                                                cx.notify();
+                                            }))
+                                            .child(ph_icon("icons/trash.svg", 15.0, 0x71717a)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("notif-settings")
+                                            .size(px(24.0))
+                                            .rounded(px(7.0))
+                                            .hover(|s| s.bg(rgb(0x16161b)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.dismiss_animated(cx);
+                                                system::open_ms_settings(
+                                                    "ms-settings:notifications",
+                                                );
+                                            }))
+                                            .child(ph_icon(
+                                                "icons/arrow-square-out.svg",
+                                                15.0,
+                                                0x71717a,
+                                            )),
+                                    ),
+                            ),
                     )
                     .when(notifs.is_empty(), |d| {
                         d.child(
@@ -1448,26 +2035,45 @@ impl FlyoutView {
                         let toast_id = n.toast_id;
                         div()
                             .id(("notif-item", idx))
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(10.0))
-                            .bg(rgb(0x0c0c0f))
-                            .hover(|s| s.bg(rgb(0x141418)))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(12.0))
+                            .bg(rgb(0x0b0b0f))
+                            .border_1()
+                            .border_color(rgb(0x17171e))
+                            .hover(|s| s.bg(rgb(0x131319)))
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(3.0))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 notifications::activate_notification(&id, hwnd, toast_id);
-                                hide_flyout_hwnd();
+                                this.dismiss_animated(cx);
                                 this.refresh_notifications_async(cx);
                             }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(ph_icon("icons/app-window.svg", 13.0, 0x71717a))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x71717a))
+                                            .child(truncate_str(&n.app_name, 34)),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xf4f4f5))
                                     .child(truncate_str(
-                                        if !n.title.is_empty() { &n.title } else { &n.app_name },
+                                        if !n.title.is_empty() {
+                                            &n.title
+                                        } else {
+                                            &n.app_name
+                                        },
                                         40,
                                     )),
                             )
@@ -1475,8 +2081,8 @@ impl FlyoutView {
                                 d.child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(0x71717a))
-                                        .child(truncate_str(&n.body, 48)),
+                                        .text_color(rgb(0xa1a1aa))
+                                        .child(truncate_str(&n.body, 54)),
                                 )
                             })
                     })),
@@ -1949,6 +2555,7 @@ impl Render for FlyoutView {
 
             return div()
                 .size_full()
+                .font_family(FONT_SANS)
                 .bg(rgba(0x00000000))
                 .flex()
                 .flex_col()
@@ -1985,9 +2592,10 @@ impl Render for FlyoutView {
                                             .when(!is_top, |d| d.items_end())
                                             .when(is_top, |d| d.items_start())
                                             .justify_center()
-                                            // 1) Main OLED panel body (painted first)
+                                            // 1) Main OLED panel body (painted first, with Abyss dot-matrix!)
                                             .child(
                                                 div()
+                                                    .relative()
                                                     .w(px(panel_w))
                                                     .h(px(cur_h))
                                                     .overflow_hidden()
@@ -2006,11 +2614,13 @@ impl Render for FlyoutView {
                                                     .flex_col()
                                                     .when(!is_top, |d| d.justify_start())
                                                     .when(is_top, |d| d.justify_end())
+                                                    .child(abyss_backdrop())
                                                     .child(
                                                         div()
+                                                            .relative()
                                                             .w(px(panel_w))
                                                             .h(px(panel_h))
-                                                            .p(px(14.0))
+                                                            .p(px(16.0))
                                                             .opacity(content_opacity)
                                                             .child(inner),
                                                     ),
@@ -2046,6 +2656,7 @@ impl Render for FlyoutView {
         // Floating cards (Context Menus & Window Previews)
         div()
             .size_full()
+            .font_family(FONT_SANS)
             .bg(rgba(0x00000000))
             .child(
                 div()

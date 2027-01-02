@@ -1,3 +1,4 @@
+use crate::assets::{FONT_DISPLAY, FONT_SANS};
 use borda_core::config::{self, BarMode, BordaConfig, Edge};
 use borda_core::win::{clipboard, hotkeys};
 use gpui::{
@@ -196,6 +197,7 @@ impl Render for SettingsView {
 
         div()
             .size_full()
+            .font_family(FONT_SANS)
             .flex()
             .bg(rgb(0x050507))
             .text_color(rgb(0xf4f4f5))
@@ -218,6 +220,7 @@ impl Render for SettingsView {
                             .gap(px(2.0))
                             .child(
                                 div()
+                                    .font_family(FONT_DISPLAY)
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0xfafafa))

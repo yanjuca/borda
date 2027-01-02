@@ -1,3 +1,4 @@
+use crate::assets::{FONT_SANS, ph_icon};
 use crate::calc::eval_math;
 use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, borda_bezier, inverted_corner};
 use crate::win_bridge::{
@@ -262,7 +263,7 @@ pub struct PaletteView {
     clip_thumb_cache: HashMap<String, Arc<Image>>,
     focus_handle: FocusHandle,
     on_command: Arc<dyn Fn(PaletteCommandId, &mut App) + Send + Sync>,
-    on_welded_changed: Arc<dyn Fn(bool, &mut App) + Send + Sync>,
+    on_welded_changed: Arc<dyn Fn(Option<f32>, &mut App) + Send + Sync>,
     _activation_sub: Subscription,
 }
 
@@ -270,7 +271,7 @@ impl PaletteView {
     pub fn new(
         cfg: BordaConfig,
         on_command: Arc<dyn Fn(PaletteCommandId, &mut App) + Send + Sync>,
-        on_welded_changed: Arc<dyn Fn(bool, &mut App) + Send + Sync>,
+        on_welded_changed: Arc<dyn Fn(Option<f32>, &mut App) + Send + Sync>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -423,40 +424,26 @@ impl PaletteView {
             );
         }
 
-        // 2) Typical Pill Dock (400..570px): Fused 1:1 Monolith directly onto Dock (exact Print 3!)
-        if dock_logical_w >= 400.0 {
-            let phys_h = (panel_h as f64 * scale).round() as i32;
-            let y = match self.cfg.edge {
-                Edge::Bottom => dock_r[1] - phys_h + overlap_px,
-                Edge::Top => dock_r[3] - overlap_px,
-                _ => dock_r[1] - phys_h + overlap_px,
-            };
-            return (
-                PaletteWeld::WeldedMonolith,
-                dock_logical_w,
-                dock_r[0],
-                y,
-                dock_phys_w,
-                phys_h,
-            );
-        }
-
-        // 3) Very narrow Pill Dock (< 400px): Flush welded centered above Dock
-        let panel_w = 460.0_f32;
-        let phys_w = (panel_w as f64 * scale).round() as i32;
+        // 2) Any Pill Dock narrower than 570px (even with only 2-6 icons!):
+        //    Expand Dock + Palette laterally TOGETHER as ONE seamless monolith (0px overhang!)
+        let fused_w = dock_logical_w.max(500.0);
+        let phys_w = (fused_w as f64 * scale).round() as i32;
         let phys_h = (panel_h as f64 * scale).round() as i32;
-        let dock_center_x = (dock_r[0] + dock_r[2]) / 2;
-        let mut x = dock_center_x - phys_w / 2;
-        x = x.clamp(
-            monitor.x + pad,
-            (monitor.x + monitor.width - phys_w - pad).max(monitor.x + pad),
-        );
+        let x = monitor.x + (monitor.width - phys_w) / 2;
         let y = match self.cfg.edge {
             Edge::Bottom => dock_r[1] - phys_h + overlap_px,
             Edge::Top => dock_r[3] - overlap_px,
             _ => dock_r[1] - phys_h + overlap_px,
         };
-        (PaletteWeld::WeldedFlush, panel_w, x, y, phys_w, phys_h)
+        (PaletteWeld::WeldedMonolith, fused_w, x, y, phys_w, phys_h)
+    }
+
+    fn fused_min_width(&self) -> Option<f32> {
+        if self.weld == PaletteWeld::WeldedMonolith {
+            Some(self.target_panel_w)
+        } else {
+            None
+        }
     }
 
     /// Recomputes target height/width after query/mode changes and resizes HWND non-reentrantly.
@@ -487,7 +474,7 @@ impl PaletteView {
         } else {
             self.anim_from_h = next_h;
         }
-        (self.on_welded_changed)(self.weld == PaletteWeld::WeldedMonolith, cx);
+        (self.on_welded_changed)(self.fused_min_width(), cx);
 
         let win_handle = window.window_handle();
         let seq = self.open_seq;
@@ -637,8 +624,7 @@ impl PaletteView {
         self.anim_from_h = 0.0;
         self.anim_seq = self.anim_seq.wrapping_add(1);
 
-        let fused = self.weld == PaletteWeld::WeldedMonolith;
-        (self.on_welded_changed)(fused, cx);
+        (self.on_welded_changed)(self.fused_min_width(), cx);
 
         let win_handle = window.window_handle();
         let focus = self.focus_handle.clone();
@@ -670,7 +656,7 @@ impl PaletteView {
         self.query.clear();
         self.selected_idx = 0;
         self.open_seq = self.open_seq.wrapping_add(1);
-        (self.on_welded_changed)(false, cx);
+        (self.on_welded_changed)(None, cx);
         hide_palette_hwnd(restore_prev);
         cx.notify();
     }
@@ -699,7 +685,7 @@ impl PaletteView {
                     palette.closing = false;
                     palette.query.clear();
                     palette.selected_idx = 0;
-                    (palette.on_welded_changed)(false, cx);
+                    (palette.on_welded_changed)(None, cx);
                     hide_palette_hwnd(restore_prev);
                     cx.notify();
                 }
@@ -884,18 +870,33 @@ impl PaletteView {
             }
             "down" => {
                 if self.shows_results() && !rows.is_empty() {
-                    self.selected_idx = (self.selected_idx + 1) % rows.len();
+                    let inverted =
+                        self.mode == PaletteMode::Launcher && self.cfg.edge == Edge::Bottom;
+                    self.selected_idx = if inverted {
+                        if self.selected_idx == 0 {
+                            rows.len() - 1
+                        } else {
+                            self.selected_idx - 1
+                        }
+                    } else {
+                        (self.selected_idx + 1) % rows.len()
+                    };
                     self.prefetch_visible_icons(cx);
                     cx.notify();
                 }
             }
             "up" => {
                 if self.shows_results() && !rows.is_empty() {
-                    self.selected_idx = if self.selected_idx == 0 {
+                    let inverted =
+                        self.mode == PaletteMode::Launcher && self.cfg.edge == Edge::Bottom;
+                    self.selected_idx = if inverted {
+                        (self.selected_idx + 1) % rows.len()
+                    } else if self.selected_idx == 0 {
                         rows.len() - 1
                     } else {
                         self.selected_idx - 1
                     };
+                    self.prefetch_visible_icons(cx);
                     cx.notify();
                 }
             }
@@ -971,13 +972,17 @@ impl PaletteView {
         } else {
             0
         };
+        let inverted_bottom = self.mode == PaletteMode::Launcher && self.cfg.edge == Edge::Bottom;
         let end = (start + MAX_VISIBLE_ROWS).min(total);
-        let visible_rows: Vec<(usize, DisplayRow)> = rows
+        let mut visible_rows: Vec<(usize, DisplayRow)> = rows
             .into_iter()
             .enumerate()
             .skip(start)
             .take(end - start)
             .collect();
+        if inverted_bottom {
+            visible_rows.reverse();
+        }
 
         let placeholder = match self.mode {
             PaletteMode::Launcher => "Buscar aplicativo ou ação...",
@@ -987,158 +992,271 @@ impl PaletteView {
         let is_clip = self.mode == PaletteMode::Clipboard;
         let has_clips = !self.clipboard_items.is_empty();
 
-        div()
-            .w_full()
-            .h_full()
+        let search_bar = div()
+            .h(px(SEARCH_ROW_H))
+            .flex_shrink_0()
+            .px(px(16.0))
             .flex()
-            .flex_col()
-            .text_color(rgb(0xf4f4f5))
-            // Sleek search header (exact Print 3, Print 4 & Clipboard video!)
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
             .child(
                 div()
-                    .h(px(SEARCH_ROW_H))
-                    .flex_shrink_0()
-                    .px(px(16.0))
+                    .flex_1()
+                    .min_w(px(0.0))
                     .flex()
                     .items_center()
-                    .justify_between()
                     .gap(px(10.0))
-                    .child(
+                    .child(ph_icon("icons/magnifying-glass.svg", 16.0, 0x71717a))
+                    .child(if !has_query {
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
-                            // Clean geometric magnifier icon
                             .child(
                                 div()
-                                    .text_base()
-                                    .text_color(rgb(0x71717a))
-                                    .child("⌕"),
+                                    .w(px(1.5))
+                                    .h(px(17.0))
+                                    .mr(px(1.0))
+                                    .bg(rgb(0xf4f4f5)),
                             )
-                            .child(if !has_query {
+                            .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .w(px(1.5))
-                                            .h(px(17.0))
-                                            .mr(px(1.0))
-                                            .bg(rgb(0xf4f4f5)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(rgb(0x71717a))
-                                            .child(placeholder),
-                                    )
-                            } else {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(0xfafafa))
-                                            .child(self.query.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(1.5))
-                                            .h(px(17.0))
-                                            .ml(px(1.0))
-                                            .bg(rgb(0xf4f4f5)),
-                                    )
-                            }),
-                    )
-                    .child(
+                                    .text_sm()
+                                    .text_color(rgb(0x71717a))
+                                    .child(placeholder),
+                            )
+                    } else {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .when(is_clip && has_clips, |d| {
-                                d.child(
-                                    div()
-                                        .id("btn-clear-clip")
-                                        .px(px(6.0))
-                                        .py(px(3.0))
-                                        .rounded(px(6.0))
-                                        .hover(|s| s.bg(rgb(0x18181b)))
-                                        .text_xs()
-                                        .text_color(rgb(0x71717a))
-                                        .on_click(cx.listener(|this, _ev, window, cx| {
-                                            this.clipboard_items =
-                                                clipboard::clear_clipboard_history();
-                                            this.selected_idx = 0;
-                                            this.sync_geometry_async(window, cx, true);
-                                            cx.notify();
-                                        }))
-                                        .child("Limpar"),
-                                )
-                            })
-                            .when(has_query, |d| {
-                                d.child(
-                                    div()
-                                        .id("btn-clear-query")
-                                        .size(px(24.0))
-                                        .rounded(px(6.0))
-                                        .hover(|s| s.bg(rgb(0x18181b)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_sm()
-                                        .text_color(rgb(0x71717a))
-                                        .on_click(cx.listener(|this, _ev, window, cx| {
-                                            this.query.clear();
-                                            this.selected_idx = 0;
-                                            this.sync_geometry_async(window, cx, true);
-                                            cx.notify();
-                                        }))
-                                        .child("×"),
-                                )
-                            }),
-                    ),
-            )
-            // Results list (only shown when user types in Launcher, or always in Clipboard!)
-            .when(show_results, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .px(px(10.0))
-                        .pb(px(10.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .when(visible_rows.is_empty(), |d| {
-                            d.items_center().justify_center().child(
+                            .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(0x52525b))
-                                    .child(match self.mode {
-                                        PaletteMode::Launcher => "Nenhum resultado encontrado",
-                                        PaletteMode::Clipboard => "Histórico do clipboard vazio",
-                                    }),
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xfafafa))
+                                    .child(self.query.clone()),
                             )
-                        })
-                        .children(visible_rows.into_iter().map(|(idx, row)| {
-                            let is_selected = idx == selected_idx;
-                            let row_for_click = row.clone();
-                            let active_bar = div()
-                                .w(px(3.0))
-                                .h(px(18.0))
-                                .rounded(px(99.0))
+                            .child(
+                                div()
+                                    .w(px(1.5))
+                                    .h(px(17.0))
+                                    .ml(px(1.0))
+                                    .bg(rgb(0xf4f4f5)),
+                            )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when(is_clip && has_clips, |d| {
+                        d.child(
+                            div()
+                                .id("btn-clear-clip")
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .hover(|s| s.bg(rgb(0x18181b)))
+                                .text_xs()
+                                .text_color(rgb(0x71717a))
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.clipboard_items = clipboard::clear_clipboard_history();
+                                    this.selected_idx = 0;
+                                    this.sync_geometry_async(window, cx, true);
+                                    cx.notify();
+                                }))
+                                .child("Limpar"),
+                        )
+                    })
+                    .when(has_query, |d| {
+                        d.child(
+                            div()
+                                .id("btn-clear-query")
+                                .size(px(24.0))
+                                .rounded(px(6.0))
+                                .hover(|s| s.bg(rgb(0x18181b)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.query.clear();
+                                    this.selected_idx = 0;
+                                    this.sync_geometry_async(window, cx, true);
+                                    cx.notify();
+                                }))
+                                .child(ph_icon("icons/x.svg", 14.0, 0x71717a)),
+                        )
+                    }),
+            );
+
+        let results_list = if show_results {
+            Some(
+                div()
+                    .flex_1()
+                    .px(px(10.0))
+                    .when(inverted_bottom, |d| d.pt(px(10.0)))
+                    .when(!inverted_bottom, |d| d.pb(px(10.0)))
+                    .flex()
+                    .flex_col()
+                    .when(inverted_bottom, |d| d.justify_end())
+                    .gap(px(2.0))
+                    .when(visible_rows.is_empty(), |d| {
+                        d.items_center().justify_center().child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x52525b))
+                                .child(match self.mode {
+                                    PaletteMode::Launcher => "Nenhum resultado encontrado",
+                                    PaletteMode::Clipboard => "Histórico do clipboard vazio",
+                                }),
+                        )
+                    })
+                    .children(visible_rows.into_iter().map(|(idx, row)| {
+                        let is_selected = idx == selected_idx;
+                        let row_for_click = row.clone();
+                        let active_bar = div()
+                            .w(px(3.0))
+                            .h(px(18.0))
+                            .rounded(px(99.0))
+                            .bg(if is_selected {
+                                rgb(0xffffff)
+                            } else {
+                                rgba(0x00000000)
+                            });
+
+                        match row {
+                            DisplayRow::Calc { expr, result } => div()
+                                .id(("calc-row", idx))
+                                .h(px(40.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(8.0))
+                                .rounded(px(10.0))
                                 .bg(if is_selected {
-                                    rgb(0xffffff)
+                                    rgb(0x16161a)
                                 } else {
                                     rgba(0x00000000)
-                                });
-
-                            match row {
-                                DisplayRow::Calc { expr, result } => div()
-                                    .id(("calc-row", idx))
+                                })
+                                .hover(|s| s.bg(rgb(0x111114)))
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    this.activate_row(
+                                        row_for_click.clone(),
+                                        false,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(active_bar)
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(0x71717a))
+                                                .child("="),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(0xa1a1aa))
+                                                .child(expr),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .pr(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff))
+                                                .child(result),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x71717a))
+                                                .child("Copiar"),
+                                        ),
+                                ),
+                            DisplayRow::Command { title, badge, .. } => div()
+                                .id(("cmd-row", idx))
+                                .h(px(40.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(8.0))
+                                .rounded(px(10.0))
+                                .bg(if is_selected {
+                                    rgb(0x16161a)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(|s| s.bg(rgb(0x111114)))
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    this.activate_row(
+                                        row_for_click.clone(),
+                                        false,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(active_bar)
+                                        .child(
+                                            div()
+                                                .size(px(22.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(ph_icon(
+                                                    "icons/lightning.svg",
+                                                    15.0,
+                                                    if is_selected { 0xffffff } else { 0x9ca3af },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(if is_selected {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_selected {
+                                                    rgb(0xffffff)
+                                                } else {
+                                                    rgb(0xd4d4d8)
+                                                })
+                                                .child(title),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .pr(px(4.0))
+                                        .text_xs()
+                                        .text_color(rgb(0x71717a))
+                                        .child(badge),
+                                ),
+                            DisplayRow::App { app, open_hwnd } => {
+                                let is_open = open_hwnd.is_some();
+                                let icon = self.icon_cache.get(&app.exe_path).cloned();
+                                div()
+                                    .id(("app-row", idx))
                                     .h(px(40.0))
                                     .flex()
                                     .items_center()
@@ -1151,97 +1269,121 @@ impl PaletteView {
                                         rgba(0x00000000)
                                     })
                                     .hover(|s| s.bg(rgb(0x111114)))
-                                    .on_click(cx.listener(move |this, _ev, window, cx| {
-                                        this.activate_row(
-                                            row_for_click.clone(),
-                                            false,
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
+                                    .on_click(cx.listener(
+                                        move |this, ev: &ClickEvent, window, cx| {
+                                            let m = ev.modifiers();
+                                            this.activate_row(
+                                                row_for_click.clone(),
+                                                m.shift,
+                                                m.control,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(10.0))
                                             .child(active_bar)
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(rgb(0x71717a))
-                                                    .child("="),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(rgb(0xa1a1aa))
-                                                    .child(expr),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(10.0))
-                                            .pr(px(4.0))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xffffff))
-                                                    .child(result),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(0x71717a))
-                                                    .child("Copiar"),
-                                            ),
-                                    ),
-                                DisplayRow::Command { title, badge, .. } => div()
-                                    .id(("cmd-row", idx))
-                                    .h(px(40.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(8.0))
-                                    .rounded(px(10.0))
-                                    .bg(if is_selected {
-                                        rgb(0x16161a)
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .hover(|s| s.bg(rgb(0x111114)))
-                                    .on_click(cx.listener(move |this, _ev, window, cx| {
-                                        this.activate_row(
-                                            row_for_click.clone(),
-                                            false,
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(10.0))
-                                            .child(active_bar)
-                                            .child(
+                                            .child(if let Some(ic) = icon {
                                                 div()
                                                     .size(px(22.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(rgb(0x1c1c20))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .text_xs()
-                                                    .text_color(rgb(0xd4d4d8))
-                                                    .child("⚡"),
-                                            )
+                                                    .child(
+                                                        img(ic).size(px(20.0)).rounded(px(5.0)),
+                                                    )
+                                            } else {
+                                                div()
+                                                    .size(px(22.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(ph_icon(
+                                                        "icons/app-window.svg",
+                                                        17.0,
+                                                        0x71717a,
+                                                    ))
+                                            })
                                             .child(
                                                 div()
+                                                    .text_sm()
+                                                    .font_weight(if is_selected {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if is_selected {
+                                                        rgb(0xffffff)
+                                                    } else {
+                                                        rgb(0xd4d4d8)
+                                                    })
+                                                    .child(truncate_one_line(&app.name, 46)),
+                                            ),
+                                    )
+                                    .when(is_open, |d| {
+                                        d.child(
+                                            div()
+                                                .pr(px(4.0))
+                                                .text_xs()
+                                                .text_color(rgb(0xa1a1aa))
+                                                .child("Aberto"),
+                                        )
+                                    })
+                            }
+                            DisplayRow::Clip(item) => {
+                                let thumb = self.clip_thumb_cache.get(&item.id).cloned();
+                                let rel = format_relative_time(item.timestamp_ms);
+                                let title = truncate_one_line(&item.preview, 54);
+                                let pin_id = item.id.clone();
+                                let pinned = item.pinned;
+                                div()
+                                    .id(("clip-row", idx))
+                                    .h(px(44.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(8.0))
+                                    .rounded(px(10.0))
+                                    .bg(if is_selected {
+                                        rgb(0x16161a)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x111114)))
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        this.activate_row(
+                                            row_for_click.clone(),
+                                            false,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(active_bar)
+                                            .when_some(thumb, |d, t| {
+                                                d.child(
+                                                    img(t)
+                                                        .h(px(26.0))
+                                                        .w(px(36.0))
+                                                        .rounded(px(5.0)),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
                                                     .text_sm()
                                                     .font_weight(if is_selected {
                                                         FontWeight::MEDIUM
@@ -1258,210 +1400,75 @@ impl PaletteView {
                                     )
                                     .child(
                                         div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
                                             .pr(px(4.0))
-                                            .text_xs()
-                                            .text_color(rgb(0x71717a))
-                                            .child(badge),
-                                    ),
-                                DisplayRow::App { app, open_hwnd } => {
-                                    let is_open = open_hwnd.is_some();
-                                    let icon = self.icon_cache.get(&app.exe_path).cloned();
-                                    let initial: String = app
-                                        .name
-                                        .chars()
-                                        .next()
-                                        .unwrap_or('A')
-                                        .to_uppercase()
-                                        .collect();
-                                    div()
-                                        .id(("app-row", idx))
-                                        .h(px(40.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .px(px(8.0))
-                                        .rounded(px(10.0))
-                                        .bg(if is_selected {
-                                            rgb(0x16161a)
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .hover(|s| s.bg(rgb(0x111114)))
-                                        .on_click(cx.listener(
-                                            move |this, ev: &ClickEvent, window, cx| {
-                                                let m = ev.modifiers();
-                                                this.activate_row(
-                                                    row_for_click.clone(),
-                                                    m.shift,
-                                                    m.control,
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(10.0))
-                                                .child(active_bar)
-                                                .child(if let Some(ic) = icon {
+                                            .when(pinned || is_selected, |d| {
+                                                d.child(
                                                     div()
-                                                        .size(px(22.0))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .child(
-                                                            img(ic)
-                                                                .size(px(20.0))
-                                                                .rounded(px(5.0)),
-                                                        )
-                                                } else {
-                                                    div()
+                                                        .id(("pin-btn", idx))
                                                         .size(px(22.0))
                                                         .rounded(px(5.0))
-                                                        .bg(rgb(0x1c1c20))
+                                                        .hover(|s| s.bg(rgb(0x27272a)))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .text_xs()
-                                                        .text_color(rgb(0xa1a1aa))
-                                                        .child(initial)
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(if is_selected {
-                                                            FontWeight::MEDIUM
+                                                        .on_click(cx.listener(
+                                                            move |this, _ev, _w, cx| {
+                                                                cx.stop_propagation();
+                                                                this.clipboard_items =
+                                                                    clipboard::toggle_pin_clipboard_item(
+                                                                        &pin_id,
+                                                                    );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(if pinned {
+                                                            ph_icon(
+                                                                "icons/push-pin-fill.svg",
+                                                                13.0,
+                                                                0xfafafa,
+                                                            )
                                                         } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .text_color(if is_selected {
-                                                            rgb(0xffffff)
-                                                        } else {
-                                                            rgb(0xd4d4d8)
-                                                        })
-                                                        .child(truncate_one_line(&app.name, 46)),
-                                                ),
-                                        )
-                                        .when(is_open, |d| {
-                                            d.child(
+                                                            ph_icon(
+                                                                "icons/push-pin.svg",
+                                                                13.0,
+                                                                0x71717a,
+                                                            )
+                                                        }),
+                                                )
+                                            })
+                                            .child(
                                                 div()
-                                                    .pr(px(4.0))
                                                     .text_xs()
-                                                    .text_color(rgb(0xa1a1aa))
-                                                    .child("Aberto"),
-                                            )
-                                        })
-                                }
-                                DisplayRow::Clip(item) => {
-                                    let thumb = self.clip_thumb_cache.get(&item.id).cloned();
-                                    let rel = format_relative_time(item.timestamp_ms);
-                                    let title = truncate_one_line(&item.preview, 54);
-                                    let pin_id = item.id.clone();
-                                    let pinned = item.pinned;
-                                    div()
-                                        .id(("clip-row", idx))
-                                        .h(px(44.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .px(px(8.0))
-                                        .rounded(px(10.0))
-                                        .bg(if is_selected {
-                                            rgb(0x16161a)
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .hover(|s| s.bg(rgb(0x111114)))
-                                        .on_click(cx.listener(move |this, _ev, window, cx| {
-                                            this.activate_row(
-                                                row_for_click.clone(),
-                                                false,
-                                                false,
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(10.0))
-                                                .child(active_bar)
-                                                .when_some(thumb, |d, t| {
-                                                    d.child(
-                                                        img(t)
-                                                            .h(px(26.0))
-                                                            .w(px(36.0))
-                                                            .rounded(px(5.0)),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .overflow_hidden()
-                                                        .text_sm()
-                                                        .font_weight(if is_selected {
-                                                            FontWeight::MEDIUM
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .text_color(if is_selected {
-                                                            rgb(0xffffff)
-                                                        } else {
-                                                            rgb(0xd4d4d8)
-                                                        })
-                                                        .child(title),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .pr(px(4.0))
-                                                .when(pinned || is_selected, |d| {
-                                                    d.child(
-                                                        div()
-                                                            .id(("pin-btn", idx))
-                                                            .px(px(4.0))
-                                                            .py(px(2.0))
-                                                            .rounded(px(5.0))
-                                                            .text_xs()
-                                                            .text_color(if pinned {
-                                                                rgb(0xfafafa)
-                                                            } else {
-                                                                rgb(0x52525b)
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _ev, _w, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.clipboard_items =
-                                                                        clipboard::toggle_pin_clipboard_item(
-                                                                            &pin_id,
-                                                                        );
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(if pinned { "★" } else { "☆" }),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x52525b))
-                                                        .child(rel),
-                                                ),
-                                        )
-                                }
+                                                    .text_color(rgb(0x52525b))
+                                                    .child(rel),
+                                            ),
+                                    )
                             }
-                        })),
-                )
-            })
+                        }
+                    })),
+            )
+        } else {
+            None
+        };
+
+        let root = div()
+            .w_full()
+            .h_full()
+            .font_family(FONT_SANS)
+            .flex()
+            .flex_col()
+            .text_color(rgb(0xf4f4f5));
+
+        if inverted_bottom {
+            root.when_some(results_list, |d, list| d.child(list))
+                .child(search_bar)
+        } else {
+            root.child(search_bar)
+                .when_some(results_list, |d, list| d.child(list))
+        }
     }
 }
 
@@ -1493,6 +1500,7 @@ impl Render for PaletteView {
         let is_left = edge == Edge::Left;
         let is_right = edge == Edge::Right;
         let is_vertical = is_left || is_right;
+        let inverted_bottom = self.mode == PaletteMode::Launcher && edge == Edge::Bottom;
         let show_ears = weld == PaletteWeld::WeldedEars;
         let total_w = if show_ears {
             panel_w + EAR_SIZE * 2.0
@@ -1609,8 +1617,12 @@ impl Render for PaletteView {
                                                 })
                                                 .flex()
                                                 .flex_col()
-                                                .when(!is_top, |d| d.justify_start())
-                                                .when(is_top, |d| d.justify_end())
+                                                .when(!is_top && !inverted_bottom, |d| {
+                                                    d.justify_start()
+                                                })
+                                                .when(is_top || inverted_bottom, |d| {
+                                                    d.justify_end()
+                                                })
                                                 .child(
                                                     div()
                                                         .w(px(panel_w))
