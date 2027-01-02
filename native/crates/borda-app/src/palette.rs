@@ -16,9 +16,9 @@ use borda_core::win::taskbar;
 use borda_core::win::windows::{self as win_mgr, WindowInfo};
 use gpui::{
     Animation, AnimationExt as _, App, ClickEvent, Context, FocusHandle, Focusable, FontWeight,
-    Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, img,
-    prelude::FluentBuilder as _, px, rgb, rgba,
+    Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, img, prelude::FluentBuilder as _, px, rgb, rgba,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -27,6 +27,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MAX_VISIBLE_ROWS: usize = 6;
 const EAR_SIZE: f32 = 16.0;
 const SEARCH_ROW_H: f32 = 54.0;
+/// Fixed transparent canvas height so typing/backspacing NEVER triggers Win32 `SetWindowPos` or
+/// D3D11 `IDXGISwapChain::ResizeBuffers` (100% zero-flicker 120fps GPU height animation!).
+const PALETTE_CANVAS_H: f32 = 368.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteMode {
@@ -366,11 +369,13 @@ impl PaletteView {
 
     fn compute_weld_and_rect(
         &self,
-        panel_h: f32,
+        _panel_h: f32,
         scale_factor: f64,
     ) -> (PaletteWeld, f32, i32, i32, i32, i32) {
         let monitor = taskbar::get_primary_monitor_bounds(dock_hwnd_val());
         let scale = scale_factor.max(0.5);
+        // Always use fixed PALETTE_CANVAS_H so typing/backspacing/switching NEVER resizes the HWND!
+        let canvas_h = PALETTE_CANVAS_H;
 
         let dock_r = get_dock_window_rect().unwrap_or([
             monitor.x + monitor.width / 2 - 260,
@@ -387,7 +392,7 @@ impl PaletteView {
         if matches!(self.cfg.edge, Edge::Left | Edge::Right) {
             let panel_w = 500.0_f32;
             let phys_w = (panel_w as f64 * scale).round() as i32;
-            let phys_h = (panel_h as f64 * scale).round() as i32;
+            let phys_h = (canvas_h as f64 * scale).round() as i32;
             let dock_center_y = (dock_r[1] + dock_r[3]) / 2;
             let x = match self.cfg.edge {
                 Edge::Left => dock_r[2] - overlap_px,
@@ -401,13 +406,13 @@ impl PaletteView {
             return (PaletteWeld::WeldedFlush, panel_w, x, y, phys_w, phys_h);
         }
 
-        // 1) Docked bar OR wide Pill (>= 520 + 32 + 18 = 570px): Concave InvertedCorner ears!
+        // 1) Docked bar OR wide Pill (>= 570px): Concave InvertedCorner ears!
         let default_welded_w = 520.0_f32;
         if self.cfg.mode == BarMode::Docked || dock_logical_w >= default_welded_w + EAR_SIZE * 2.0 + 18.0
         {
             let total_w = default_welded_w + EAR_SIZE * 2.0;
             let phys_w = (total_w as f64 * scale).round() as i32;
-            let phys_h = (panel_h as f64 * scale).round() as i32;
+            let phys_h = (canvas_h as f64 * scale).round() as i32;
             let dock_center_x = (dock_r[0] + dock_r[2]) / 2;
             let mut x = dock_center_x - phys_w / 2;
             x = x.clamp(
@@ -429,12 +434,17 @@ impl PaletteView {
             );
         }
 
-        // 2) Any Pill Dock narrower than 570px (even with only 2-6 icons!):
-        //    Expand Dock + Palette laterally TOGETHER as ONE seamless monolith (0px overhang!)
-        let fused_w = dock_logical_w.max(500.0);
-        let phys_w = (fused_w as f64 * scale).round() as i32;
-        let phys_h = (panel_h as f64 * scale).round() as i32;
-        let x = monitor.x + (monitor.width - phys_w) / 2;
+        // 2) Pill Dock narrower than 570px:
+        //    Match exact Dock width whenever >= 420px (ZERO Dock ResizeBuffers flicker!),
+        //    and expand Dock + Palette smoothly to 460px only when Dock is very narrow (< 420px).
+        let fused_w = dock_logical_w.max(460.0);
+        let (x, phys_w) = if dock_logical_w >= 460.0 {
+            (dock_r[0], dock_phys_w)
+        } else {
+            let pw = (fused_w as f64 * scale).round() as i32;
+            (monitor.x + (monitor.width - pw) / 2, pw)
+        };
+        let phys_h = (canvas_h as f64 * scale).round() as i32;
         let y = match self.cfg.edge {
             Edge::Bottom => dock_r[1] - phys_h + overlap_px,
             Edge::Top => dock_r[3] - overlap_px,
@@ -455,7 +465,8 @@ impl PaletteView {
         }
     }
 
-    /// Recomputes target height/width after query/mode changes and resizes HWND non-reentrantly.
+    /// Updates target GPU height on typing/mode changes — ZERO Win32 HWND resize needed because
+    /// the transparent canvas is fixed at `PALETTE_CANVAS_H` (100% flicker-free 120fps!).
     fn sync_geometry_async(&mut self, window: &mut Window, cx: &mut Context<Self>, animate: bool) {
         let row_count = if self.shows_results() {
             self.build_rows().len()
@@ -467,13 +478,13 @@ impl PaletteView {
         let (next_weld, next_w, px_x, px_y, px_w, px_h) =
             self.compute_weld_and_rect(next_h, window.scale_factor() as f64);
 
-        let size_changed =
-            (next_h - prev_h).abs() > 0.5 || (next_w - self.target_panel_w).abs() > 0.5 || next_weld != self.weld;
-        if !size_changed {
+        let width_or_weld_changed =
+            (next_w - self.target_panel_w).abs() > 0.5 || next_weld != self.weld;
+        let height_changed = (next_h - prev_h).abs() > 0.5;
+        if !height_changed && !width_or_weld_changed {
             return;
         }
 
-        let shrinking = animate && next_h < prev_h;
         self.weld = next_weld;
         self.target_panel_w = next_w;
         self.target_panel_h = next_h;
@@ -485,36 +496,26 @@ impl PaletteView {
             self.anim_from_w = self.target_panel_w;
             self.anim_from_h = next_h;
         }
-        (self.on_welded_changed)(self.fused_spec(360), cx);
 
-        let win_handle = window.window_handle();
-        let seq = self.open_seq;
-        let aseq = self.anim_seq;
-        cx.spawn(async move |this, cx| {
-            // When shrinking a welded panel, let the 360ms liquid retract finish BEFORE
-            // trimming the HWND height so the retraction never clips abruptly!
-            if shrinking {
-                cx.background_executor()
-                    .timer(Duration::from_millis(365))
-                    .await;
-            }
-            let still_current = this
-                .update(cx, |p, _| {
-                    p.open_seq == seq
-                        && (!shrinking || p.anim_seq == aseq)
-                        && is_palette_visible()
-                        && !p.closing
-                })
-                .unwrap_or(false);
-            if !still_current {
-                return;
-            }
-            move_resize_palette_hwnd(px_x, px_y, px_w, px_h);
-            let _ = win_handle.update(cx, |_, window, _| {
-                window.refresh();
-            });
-        })
-        .detach();
+        // Only touch HWND if width/weld/config actually changed (never on typing height changes!)
+        if width_or_weld_changed {
+            (self.on_welded_changed)(self.fused_spec(360), cx);
+            let win_handle = window.window_handle();
+            let seq = self.open_seq;
+            cx.spawn(async move |this, cx| {
+                let still_current = this
+                    .update(cx, |p, _| p.open_seq == seq && is_palette_visible() && !p.closing)
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+                move_resize_palette_hwnd(px_x, px_y, px_w, px_h);
+                let _ = win_handle.update(cx, |_, window, _| {
+                    window.refresh();
+                });
+            })
+            .detach();
+        }
     }
 
     fn cache_clipboard_thumbs(&mut self) {
@@ -1583,6 +1584,12 @@ impl Render for PaletteView {
         div()
             .size_full()
             .bg(rgba(0x00000000))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.dismiss_animated(true, cx);
+                }),
+            )
             .flex()
             .flex_col()
             .when(!is_top && !is_vertical, |d| d.justify_end())
@@ -1593,6 +1600,9 @@ impl Render for PaletteView {
                     .id("palette-liquid-shell")
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(Self::on_key_down))
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
                     .w_full()
                     .flex()
                     .when(!is_top && !is_vertical, |d| d.items_end())
@@ -1617,13 +1627,7 @@ impl Render for PaletteView {
                                     } else {
                                         panel_w
                                     };
-                                    let ear_p = if closing {
-                                        1.0 - delta
-                                    } else if from_h <= 1.0 {
-                                        delta
-                                    } else {
-                                        1.0
-                                    };
+                                    let ear_p = (cur_h / 24.0).clamp(0.0, 1.0);
                                     let content_opacity = if closing {
                                         (1.0 - delta * 1.25).clamp(0.0, 1.0)
                                     } else if from_h <= 1.0 {

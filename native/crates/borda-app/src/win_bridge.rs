@@ -34,6 +34,8 @@ static PALETTE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static FLYOUT_VISIBLE: AtomicBool = AtomicBool::new(false);
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
 static DOCK_HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_PALETTE_RECT: OnceLock<Mutex<Option<[i32; 4]>>> = OnceLock::new();
+static LAST_FLYOUT_RECT: OnceLock<Mutex<Option<[i32; 4]>>> = OnceLock::new();
 
 const DOCK_ANIM_DURATION_MS: f64 = 1000.0;
 const DOCK_MENU_REVEAL_MS: f64 = 340.0;
@@ -296,18 +298,42 @@ pub fn move_resize_palette_hwnd(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i
     if hwnd_val == 0 {
         return;
     }
+    let next = [phys_x, phys_y, phys_w.max(1), phys_h.max(1)];
+    let cache = LAST_PALETTE_RECT.get_or_init(|| Mutex::new(None));
+    let same_rect = {
+        let mut guard = cache.lock();
+        if *guard == Some(next) {
+            true
+        } else {
+            *guard = Some(next);
+            false
+        }
+    };
     unsafe {
         let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
-        disable_dwm_frame(hwnd);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            phys_x,
-            phys_y,
-            phys_w.max(1),
-            phys_h.max(1),
-            SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        // Never call `disable_dwm_frame` or `SWP_FRAMECHANGED` here (already set in `configure_palette_hwnd`):
+        // avoiding frame rebuilds & redundant size changes prevents D3D11 `ResizeBuffers` 1-frame flickers!
+        if same_rect {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                next[0],
+                next[1],
+                next[2],
+                next[3],
+                SWP_NOACTIVATE,
+            );
+        }
     }
 }
 
@@ -408,18 +434,41 @@ pub fn move_resize_flyout_hwnd(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i3
     if hwnd_val == 0 {
         return;
     }
+    let next = [phys_x, phys_y, phys_w.max(1), phys_h.max(1)];
+    let cache = LAST_FLYOUT_RECT.get_or_init(|| Mutex::new(None));
+    let same_rect = {
+        let mut guard = cache.lock();
+        if *guard == Some(next) {
+            true
+        } else {
+            *guard = Some(next);
+            false
+        }
+    };
     unsafe {
         let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
-        disable_dwm_frame(hwnd);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            phys_x,
-            phys_y,
-            phys_w.max(1),
-            phys_h.max(1),
-            SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        // Avoid `disable_dwm_frame` + `SWP_FRAMECHANGED` + redundant ResizeBuffers on every open!
+        if same_rect {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                next[0],
+                next[1],
+                next[2],
+                next[3],
+                SWP_NOACTIVATE,
+            );
+        }
     }
 }
 

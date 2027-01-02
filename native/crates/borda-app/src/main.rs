@@ -237,7 +237,7 @@ fn main() {
             });
             let cfg_init = shared_cfg.lock().clone();
             let pal_init_w = px(520.0);
-            let pal_init_h = px(54.0);
+            let pal_init_h = px(368.0);
             let palette_bounds = Bounds::new(
                 point(
                     display_bounds.origin.x + (display_bounds.size.width - pal_init_w) / 2.0,
@@ -279,7 +279,7 @@ fn main() {
 
             // 2) Pre-warmed, hidden, focusable FlyoutWindow (Control Center, Calendar, Context Menus, Previews)
             let fly_init_w = px(408.0);
-            let fly_init_h = px(448.0);
+            let fly_init_h = px(556.0);
             let flyout_bounds = Bounds::new(
                 point(
                     display_bounds.origin.x + (display_bounds.size.width - fly_init_w) / 2.0,
