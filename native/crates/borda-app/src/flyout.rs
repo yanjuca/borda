@@ -1,4 +1,4 @@
-use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, inverted_corner};
+use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, borda_bezier, inverted_corner};
 use crate::shell::{apply_native_shell, restore_native_shell};
 use crate::win_bridge::{
     configure_flyout_hwnd, dock_hwnd_val, get_cursor_pos_px, get_dock_window_rect,
@@ -19,8 +19,8 @@ use gpui::{
     Animation, AnimationExt as _, App, Context, FocusHandle, Focusable, FontWeight, Image,
     ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseUpEvent,
     ObjectFit, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Subscription, Window, div, ease_out_quint, img,
-    prelude::FluentBuilder as _, px, rgb, rgba,
+    Styled as _, StyledImage as _, Subscription, Window, div, img, prelude::FluentBuilder as _, px,
+    rgb, rgba,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -267,13 +267,17 @@ impl FlyoutView {
             cx.notify();
             return;
         }
+        let close_ms = match self.mode {
+            FlyoutMode::Calendar => 340,
+            _ => 320,
+        };
         self.closing = true;
         self.open_seq = self.open_seq.wrapping_add(1);
         let close_seq = self.open_seq;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(185))
+                .timer(Duration::from_millis(close_ms + 10))
                 .await;
             let _ = this.update(cx, |flyout, cx| {
                 if flyout.open_seq == close_seq && flyout.closing {
@@ -1882,9 +1886,16 @@ impl Render for FlyoutView {
         };
 
         let anim_duration = if closing {
-            Duration::from_millis(180)
+            match &self.mode {
+                FlyoutMode::Calendar => Duration::from_millis(340),
+                _ => Duration::from_millis(320),
+            }
         } else {
-            Duration::from_millis(270)
+            match &self.mode {
+                FlyoutMode::Calendar => Duration::from_millis(720),
+                FlyoutMode::ControlCenter => Duration::from_millis(620),
+                _ => Duration::from_millis(320),
+            }
         };
 
         // Welded Liquid Notch Mode (Prints 1 & 2): emerges seamlessly out of the Dock edge
@@ -1933,7 +1944,7 @@ impl Render for FlyoutView {
                                 .child(body)
                                 .with_animation(
                                     ("flyout-liquid-anim", open_seq),
-                                    Animation::new(anim_duration).with_easing(ease_out_quint()),
+                                    Animation::new(anim_duration).with_easing(borda_bezier),
                                     move |inner, delta| {
                                         let p = if closing { 1.0 - delta } else { delta };
                                         let cur_h = (panel_h * p).max(1.0);
@@ -2026,8 +2037,8 @@ impl Render for FlyoutView {
                     .child(body)
                     .with_animation(
                         ("flyout-open-anim", open_seq),
-                        Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-                        |el, delta| el.opacity(0.2 + 0.8 * delta).mt(px((1.0 - delta) * 6.0)),
+                        Animation::new(Duration::from_millis(320)).with_easing(borda_bezier),
+                        |el, delta| el.opacity(0.2 + 0.8 * delta).mt(px((1.0 - delta) * 8.0)),
                     ),
             )
             .into_any_element()

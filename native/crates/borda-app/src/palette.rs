@@ -1,5 +1,5 @@
 use crate::calc::eval_math;
-use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, inverted_corner};
+use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, borda_bezier, inverted_corner};
 use crate::win_bridge::{
     configure_palette_hwnd, dock_hwnd_val, get_dock_window_rect, hide_flyout_hwnd,
     hide_palette_hwnd, hwnd_from_window, is_palette_visible, move_resize_palette_hwnd,
@@ -15,8 +15,8 @@ use borda_core::win::windows::{self as win_mgr, WindowInfo};
 use gpui::{
     Animation, AnimationExt as _, App, ClickEvent, Context, FocusHandle, Focusable, FontWeight,
     Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    ease_out_quint, img, prelude::FluentBuilder as _, px, rgb, rgba,
+    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, img,
+    prelude::FluentBuilder as _, px, rgb, rgba,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -493,11 +493,11 @@ impl PaletteView {
         let seq = self.open_seq;
         let aseq = self.anim_seq;
         cx.spawn(async move |this, cx| {
-            // When shrinking a welded panel, let the 170ms liquid retract finish BEFORE
+            // When shrinking a welded panel, let the 360ms liquid retract finish BEFORE
             // trimming the HWND height so the retraction never clips abruptly!
             if shrinking {
                 cx.background_executor()
-                    .timer(Duration::from_millis(175))
+                    .timer(Duration::from_millis(365))
                     .await;
             }
             let still_current = this
@@ -683,12 +683,16 @@ impl PaletteView {
         self.anim_from_h = self.target_panel_h;
         self.open_seq = self.open_seq.wrapping_add(1);
         self.anim_seq = self.anim_seq.wrapping_add(1);
+        let close_ms = match self.mode {
+            PaletteMode::Launcher => 280,
+            PaletteMode::Clipboard => 300,
+        };
         let close_seq = self.open_seq;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(180))
+                .timer(Duration::from_millis(close_ms + 10))
                 .await;
             let _ = this.update(cx, |palette, cx| {
                 if palette.open_seq == close_seq && palette.closing {
@@ -1506,11 +1510,17 @@ impl Render for PaletteView {
             CornerQuadrant::Bl
         };
         let anim_duration = if closing {
-            Duration::from_millis(175)
+            match self.mode {
+                PaletteMode::Launcher => Duration::from_millis(280),
+                PaletteMode::Clipboard => Duration::from_millis(300),
+            }
         } else if from_h <= 1.0 {
-            Duration::from_millis(260)
+            match self.mode {
+                PaletteMode::Launcher => Duration::from_millis(420),
+                PaletteMode::Clipboard => Duration::from_millis(560),
+            }
         } else {
-            Duration::from_millis(170)
+            Duration::from_millis(360)
         };
 
         div()
@@ -1539,7 +1549,7 @@ impl Render for PaletteView {
                             .child(body)
                             .with_animation(
                                 ("palette-liquid-anim", anim_seq),
-                                Animation::new(anim_duration).with_easing(ease_out_quint()),
+                                Animation::new(anim_duration).with_easing(borda_bezier),
                                 move |inner, delta| {
                                     let target_h = if closing { 0.0 } else { panel_h };
                                     let cur_h = (from_h + (target_h - from_h) * delta).max(1.0);

@@ -1,3 +1,4 @@
+use crate::notch::cubic_bezier_f64;
 use gpui::Window;
 use parking_lot::{Condvar, Mutex};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -35,7 +36,7 @@ static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
 static DOCK_HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 const DOCK_ANIM_DURATION_MS: f64 = 1000.0;
-const DOCK_MENU_REVEAL_MS: f64 = 220.0;
+const DOCK_MENU_REVEAL_MS: f64 = 340.0;
 
 struct DockAnimState {
     has_geom: bool,
@@ -89,68 +90,8 @@ fn dock_anim_sync() -> &'static (Mutex<DockAnimState>, Condvar) {
     })
 }
 
-/// Exact CSS `cubic-bezier(x1, y1, x2, y2)` solver (Newton-Raphson + bisection fallback).
-fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
-    if t <= 0.0 {
-        return 0.0;
-    }
-    if t >= 1.0 {
-        return 1.0;
-    }
-    let cx = 3.0 * x1;
-    let bx = 3.0 * (x2 - x1) - cx;
-    let ax = 1.0 - cx - bx;
-
-    let cy = 3.0 * y1;
-    let by = 3.0 * (y2 - y1) - cy;
-    let ay = 1.0 - cy - by;
-
-    let sample_x = |u: f64| ((ax * u + bx) * u + cx) * u;
-    let sample_dx = |u: f64| (3.0 * ax * u + 2.0 * bx) * u + cx;
-    let sample_y = |u: f64| ((ay * u + by) * u + cy) * u;
-
-    let mut lo = 0.0_f64;
-    let mut hi = 1.0_f64;
-    let mut u = t;
-
-    for _ in 0..8 {
-        let err = sample_x(u) - t;
-        if err.abs() < 1e-6 {
-            return sample_y(u).clamp(0.0, 1.0);
-        }
-        if err < 0.0 {
-            lo = u;
-        } else {
-            hi = u;
-        }
-        let dx = sample_dx(u);
-        if dx.abs() > 1e-6 {
-            let next = u - err / dx;
-            if next > lo && next < hi {
-                u = next;
-                continue;
-            }
-        }
-        u = 0.5 * (lo + hi);
-    }
-
-    for _ in 0..10 {
-        let err = sample_x(u) - t;
-        if err.abs() < 1e-6 {
-            break;
-        }
-        if err < 0.0 {
-            lo = u;
-        } else {
-            hi = u;
-        }
-        u = 0.5 * (lo + hi);
-    }
-    sample_y(u).clamp(0.0, 1.0)
-}
-
 fn dock_ease(t: f64) -> f64 {
-    cubic_bezier(0.04, 0.78, 0.15, 0.98, t)
+    cubic_bezier_f64(0.04, 0.78, 0.15, 0.98, t)
 }
 
 fn lerp_pos(st: &DockAnimState, p: f64) -> (i32, i32) {
