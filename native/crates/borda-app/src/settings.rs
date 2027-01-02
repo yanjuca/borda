@@ -409,71 +409,53 @@ impl Render for SettingsView {
                                 ))
                                 .into_any_element()
                         }
-                        SettingsTab::Hotkeys => {
-                            let is_floating = self.cfg.launcher_mode != "welded";
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(self.render_toggle_row(
-                                    "tgl-launcher",
-                                    "Command Palette na tecla Win",
-                                    "Substitui o toque isolado da tecla Windows",
-                                    self.cfg.launcher_enabled,
-                                    |this, _ev, _w, cx| {
-                                        this.update_cfg(
-                                            |c| c.launcher_enabled = !c.launcher_enabled,
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                ))
-                                .child(self.render_segmented_row(
-                                    "palette-mode",
-                                    "Posição da Command Palette",
-                                    "Flutuante no centro da tela ou ancorada acima da dock",
-                                    is_floating,
-                                    vec![("Flutuante", true), ("Ancorada", false)],
-                                    |c, fl| {
-                                        c.launcher_mode = if fl {
-                                            "floating".to_string()
-                                        } else {
-                                            "welded".to_string()
-                                        };
-                                    },
-                                    cx,
-                                ))
-                                .child(self.render_toggle_row(
-                                    "tgl-clip",
-                                    "Histórico do Clipboard (Win+V)",
-                                    "Substitui o histórico nativo do Windows",
-                                    self.cfg.clipboard_history_enabled,
-                                    |this, _ev, _w, cx| {
-                                        this.update_cfg(
-                                            |c| {
-                                                c.clipboard_history_enabled =
-                                                    !c.clipboard_history_enabled
-                                            },
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                ))
-                                .child(self.render_toggle_row(
-                                    "tgl-override",
-                                    "Atalhos Win+A, Win+N e Win+1..9",
-                                    "Control Center, Notificações e apps rápidos da dock",
-                                    self.cfg.override_hotkeys,
-                                    |this, _ev, _w, cx| {
-                                        this.update_cfg(
-                                            |c| c.override_hotkeys = !c.override_hotkeys,
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                ))
-                                .into_any_element()
-                        }
+                        SettingsTab::Hotkeys => div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(self.render_toggle_row(
+                                "tgl-launcher",
+                                "Command Palette na tecla Win",
+                                "Substitui o toque isolado da tecla Windows",
+                                self.cfg.launcher_enabled,
+                                |this, _ev, _w, cx| {
+                                    this.update_cfg(
+                                        |c| c.launcher_enabled = !c.launcher_enabled,
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .child(self.render_toggle_row(
+                                "tgl-clip",
+                                "Histórico do Clipboard (Win+V)",
+                                "Substitui o histórico nativo do Windows",
+                                self.cfg.clipboard_history_enabled,
+                                |this, _ev, _w, cx| {
+                                    this.update_cfg(
+                                        |c| {
+                                            c.clipboard_history_enabled =
+                                                !c.clipboard_history_enabled
+                                        },
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .child(self.render_toggle_row(
+                                "tgl-override",
+                                "Atalhos Win+A, Win+N e Win+1..9",
+                                "Control Center, Notificações e apps rápidos da dock",
+                                self.cfg.override_hotkeys,
+                                |this, _ev, _w, cx| {
+                                    this.update_cfg(
+                                        |c| c.override_hotkeys = !c.override_hotkeys,
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .into_any_element(),
                     }),
             )
     }

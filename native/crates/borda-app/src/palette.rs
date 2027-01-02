@@ -2,8 +2,8 @@ use crate::calc::eval_math;
 use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, inverted_corner};
 use crate::win_bridge::{
     configure_palette_hwnd, dock_hwnd_val, get_dock_window_rect, hide_flyout_hwnd,
-    hide_palette_hwnd, hwnd_from_window, is_dock_visible, is_palette_visible,
-    move_resize_palette_hwnd, reveal_palette_hwnd,
+    hide_palette_hwnd, hwnd_from_window, is_palette_visible, move_resize_palette_hwnd,
+    reveal_dock_for_menu, reveal_palette_hwnd,
 };
 use base64::Engine as _;
 use borda_core::config::{BarMode, BordaConfig, Edge};
@@ -34,13 +34,11 @@ pub enum PaletteMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaletteWeld {
-    /// Centered floating card (Dock hidden / fullscreen / floating mode / vertical edge)
-    Floating,
     /// Welded with concave 16px InvertedCorner ears above a wider Dock / Docked bar
     WeldedEars,
     /// Fused 1:1 monolith directly onto the Pill Dock (exact Print 3 & Clipboard video!)
     WeldedMonolith,
-    /// Flush welded above a very narrow Pill Dock without altering Dock width
+    /// Flush welded directly adjacent to a narrow Pill or vertical Left/Right Dock
     WeldedFlush,
 }
 
@@ -48,7 +46,6 @@ enum PaletteWeld {
 pub enum PaletteCommandId {
     OpenSettings,
     ToggleBarMode,
-    TogglePalettePosition,
     OpenControlCenter,
     OpenCalendar,
     OpenClipboard,
@@ -79,12 +76,6 @@ const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         id: PaletteCommandId::ToggleBarMode,
         title: "Alternar estilo da Dock (Pill / Docked)",
         keywords: "modo pill docked barra dock estilo alternar",
-        badge: "Borda",
-    },
-    BuiltinCommand {
-        id: PaletteCommandId::TogglePalettePosition,
-        title: "Alternar posição da Palette (Flutuante / Ancorada)",
-        keywords: "palette flutuante ancorada welded floating modo posicao",
         badge: "Borda",
     },
     BuiltinCommand {
@@ -297,8 +288,8 @@ impl PaletteView {
         let mut this = Self {
             cfg,
             mode: PaletteMode::Launcher,
-            weld: PaletteWeld::Floating,
-            target_panel_w: 580.0,
+            weld: PaletteWeld::WeldedMonolith,
+            target_panel_w: 520.0,
             target_panel_h: SEARCH_ROW_H,
             anim_from_h: 0.0,
             anim_seq: 0,
@@ -374,21 +365,6 @@ impl PaletteView {
     ) -> (PaletteWeld, f32, i32, i32, i32, i32) {
         let monitor = taskbar::get_primary_monitor_bounds(dock_hwnd_val());
         let scale = scale_factor.max(0.5);
-        let can_weld = self.cfg.launcher_mode == "welded"
-            && is_dock_visible()
-            && matches!(self.cfg.edge, Edge::Bottom | Edge::Top);
-
-        if !can_weld {
-            let panel_w = 596.0_f32;
-            let phys_w = (panel_w as f64 * scale).round() as i32;
-            let phys_h = (panel_h as f64 * scale).round() as i32;
-            // Anchor floating palette top at a fixed comfortable upper-center spot so
-            // expanding from 54px -> 330px grows cleanly DOWNWARD without jumping!
-            let fixed_top_y =
-                monitor.y + (monitor.height as f64 * 0.28).round() as i32;
-            let x = monitor.x + (monitor.width - phys_w) / 2;
-            return (PaletteWeld::Floating, panel_w, x, fixed_top_y, phys_w, phys_h);
-        }
 
         let dock_r = get_dock_window_rect().unwrap_or([
             monitor.x + monitor.width / 2 - 260,
@@ -400,6 +376,24 @@ impl PaletteView {
         let dock_logical_w = (dock_phys_w as f64 / scale) as f32;
         let overlap_px = scale.round().max(1.0) as i32;
         let pad = (8.0 * scale).round() as i32;
+
+        // Vertical dock edges (Left / Right): weld flush directly against the vertical Dock
+        if matches!(self.cfg.edge, Edge::Left | Edge::Right) {
+            let panel_w = 500.0_f32;
+            let phys_w = (panel_w as f64 * scale).round() as i32;
+            let phys_h = (panel_h as f64 * scale).round() as i32;
+            let dock_center_y = (dock_r[1] + dock_r[3]) / 2;
+            let x = match self.cfg.edge {
+                Edge::Left => dock_r[2] - overlap_px,
+                Edge::Right => dock_r[0] - phys_w + overlap_px,
+                _ => dock_r[2] - overlap_px,
+            };
+            let y = (dock_center_y - phys_h / 2).clamp(
+                monitor.y + pad,
+                (monitor.y + monitor.height - phys_h - pad).max(monitor.y + pad),
+            );
+            return (PaletteWeld::WeldedFlush, panel_w, x, y, phys_w, phys_h);
+        }
 
         // 1) Docked bar OR wide Pill (>= 520 + 32 + 18 = 570px): Concave InvertedCorner ears!
         let default_welded_w = 520.0_f32;
@@ -483,7 +477,7 @@ impl PaletteView {
             return;
         }
 
-        let shrinking = animate && next_h < prev_h && !matches!(next_weld, PaletteWeld::Floating);
+        let shrinking = animate && next_h < prev_h;
         self.weld = next_weld;
         self.target_panel_w = next_w;
         self.target_panel_h = next_h;
@@ -612,6 +606,8 @@ impl PaletteView {
             self.dismiss_animated(true, cx);
             return;
         }
+        // Palette & Clipboard are ALWAYS welded to the Dock: reveal the Dock if Intellihide hid it!
+        reveal_dock_for_menu();
         self.closing = false;
         self.mode = mode;
         self.query.clear();
@@ -679,10 +675,6 @@ impl PaletteView {
 
     pub fn dismiss_animated(&mut self, restore_prev: bool, cx: &mut Context<Self>) {
         if !is_palette_visible() || self.closing {
-            return;
-        }
-        if matches!(self.weld, PaletteWeld::Floating) {
-            self.dismiss_immediate(restore_prev, cx);
             return;
         }
         self.closing = true;
@@ -1490,36 +1482,11 @@ impl Render for PaletteView {
 
         let body = self.render_inner_body(cx);
 
-        // 1) Floating Command Palette / Clipboard (Print 4!)
-        if matches!(weld, PaletteWeld::Floating) {
-            let open_seq = self.open_seq;
-            return div()
-                .size_full()
-                .bg(rgba(0x00000000))
-                .child(
-                    div()
-                        .id("palette-card")
-                        .track_focus(&self.focus_handle)
-                        .on_key_down(cx.listener(Self::on_key_down))
-                        .size_full()
-                        .bg(rgb(BG_OLED))
-                        .border_1()
-                        .border_color(rgb(BORDER_OLED))
-                        .rounded(px(16.0))
-                        .overflow_hidden()
-                        .child(body)
-                        .with_animation(
-                            ("palette-float-anim", open_seq),
-                            Animation::new(Duration::from_millis(160))
-                                .with_easing(ease_out_quint()),
-                            |el, delta| el.opacity(0.2 + 0.8 * delta).mt(px((1.0 - delta) * 6.0)),
-                        ),
-                )
-                .into_any_element();
-        }
-
-        // 2) Welded Liquid Mode (Print 3 Monolith / Concave InvertedCorner Ears / Flush!)
+        // Always Welded Liquid Mode (Print 3 Monolith / Concave InvertedCorner Ears / Flush!)
         let is_top = edge == Edge::Top;
+        let is_left = edge == Edge::Left;
+        let is_right = edge == Edge::Right;
+        let is_vertical = is_left || is_right;
         let show_ears = weld == PaletteWeld::WeldedEars;
         let total_w = if show_ears {
             panel_w + EAR_SIZE * 2.0
@@ -1549,8 +1516,9 @@ impl Render for PaletteView {
             .bg(rgba(0x00000000))
             .flex()
             .flex_col()
-            .when(!is_top, |d| d.justify_end())
+            .when(!is_top && !is_vertical, |d| d.justify_end())
             .when(is_top, |d| d.justify_start())
+            .when(is_vertical, |d| d.justify_center())
             .child(
                 div()
                     .id("palette-liquid-shell")
@@ -1558,8 +1526,9 @@ impl Render for PaletteView {
                     .on_key_down(cx.listener(Self::on_key_down))
                     .w_full()
                     .flex()
-                    .when(!is_top, |d| d.items_end())
+                    .when(!is_top && !is_vertical, |d| d.items_end())
                     .when(is_top, |d| d.items_start())
+                    .when(is_vertical, |d| d.items_center())
                     .justify_center()
                     .child(
                         div()
@@ -1592,8 +1561,9 @@ impl Render for PaletteView {
                                         .w(px(total_w))
                                         .h(px(cur_h))
                                         .flex()
-                                        .when(!is_top, |d| d.items_end())
+                                        .when(!is_top && !is_vertical, |d| d.items_end())
                                         .when(is_top, |d| d.items_start())
+                                        .when(is_vertical, |d| d.items_center())
                                         .justify_center()
                                         // 1) Main OLED panel body (painted first)
                                         .child(
@@ -1603,13 +1573,27 @@ impl Render for PaletteView {
                                                 .overflow_hidden()
                                                 .bg(rgb(BG_OLED))
                                                 .border_color(rgb(BORDER_OLED))
-                                                .border_l_1()
-                                                .border_r_1()
-                                                .when(!is_top, |d| {
-                                                    d.border_t_1().rounded_t(px(radius))
+                                                .when(!is_vertical, |d| {
+                                                    d.border_l_1()
+                                                        .border_r_1()
+                                                        .when(!is_top, |b| {
+                                                            b.border_t_1().rounded_t(px(radius))
+                                                        })
+                                                        .when(is_top, |b| {
+                                                            b.border_b_1().rounded_b(px(radius))
+                                                        })
                                                 })
-                                                .when(is_top, |d| {
-                                                    d.border_b_1().rounded_b(px(radius))
+                                                .when(is_left, |d| {
+                                                    d.border_t_1()
+                                                        .border_r_1()
+                                                        .border_b_1()
+                                                        .rounded_r(px(radius))
+                                                })
+                                                .when(is_right, |d| {
+                                                    d.border_t_1()
+                                                        .border_l_1()
+                                                        .border_b_1()
+                                                        .rounded_l(px(radius))
                                                 })
                                                 .flex()
                                                 .flex_col()

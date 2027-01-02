@@ -2,8 +2,8 @@ use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, inverted_corner};
 use crate::shell::{apply_native_shell, restore_native_shell};
 use crate::win_bridge::{
     configure_flyout_hwnd, dock_hwnd_val, get_cursor_pos_px, get_dock_window_rect,
-    hide_flyout_hwnd, hide_palette_hwnd, hwnd_from_window, is_dock_visible, is_flyout_visible,
-    is_palette_visible, move_resize_flyout_hwnd, reveal_flyout_hwnd,
+    hide_flyout_hwnd, hide_palette_hwnd, hwnd_from_window, is_flyout_visible,
+    is_palette_visible, move_resize_flyout_hwnd, reveal_dock_for_menu, reveal_flyout_hwnd,
 };
 use base64::Engine as _;
 use borda_core::config::{self, BarMode, BordaConfig, Edge, PinnedApp};
@@ -297,7 +297,6 @@ impl FlyoutView {
         let monitor = taskbar::get_primary_monitor_bounds(dock_hwnd_val());
         let scale = scale_factor.max(0.5);
         let can_weld = matches!(mode, FlyoutMode::ControlCenter | FlyoutMode::Calendar)
-            && is_dock_visible()
             && matches!(self.cfg.edge, Edge::Bottom | Edge::Top);
 
         let dock_r = get_dock_window_rect().unwrap_or([
@@ -514,6 +513,11 @@ impl FlyoutView {
 
         if is_flyout_visible() {
             hide_flyout_hwnd();
+        }
+
+        // Control Center & Calendar are ALWAYS welded to the Dock: reveal the Dock if Intellihide hid it!
+        if matches!(mode, FlyoutMode::ControlCenter | FlyoutMode::Calendar) {
+            reveal_dock_for_menu();
         }
 
         self.closing = false;

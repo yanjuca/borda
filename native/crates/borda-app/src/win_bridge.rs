@@ -1,6 +1,7 @@
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PCSTR;
 use windows::Win32::Foundation::{BOOL, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -29,6 +30,7 @@ static PREV_FOREGROUND_HWND: AtomicIsize = AtomicIsize::new(0);
 static PALETTE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static FLYOUT_VISIBLE: AtomicBool = AtomicBool::new(false);
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
+static DOCK_HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn hwnd_from_window(window: &Window) -> Option<isize> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -383,6 +385,24 @@ pub fn is_dock_visible() -> bool {
     DOCK_VISIBLE.load(Ordering::SeqCst)
 }
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn is_dock_held_for_menu() -> bool {
+    now_epoch_ms() < DOCK_HOLD_UNTIL_MS.load(Ordering::Acquire)
+}
+
+/// Immediately shows the Dock when opening a welded menu (even if hidden by Intellihide/fullscreen)
+/// and holds it visible for 400ms so the shell watcher never races with the menu's async reveal.
+pub fn reveal_dock_for_menu() {
+    DOCK_HOLD_UNTIL_MS.store(now_epoch_ms().saturating_add(400), Ordering::Release);
+    set_dock_visible_hwnd(true);
+}
+
 pub fn set_dock_visible_hwnd(visible: bool) {
     DOCK_VISIBLE.store(visible, Ordering::SeqCst);
     let hwnd_val = DOCK_HWND.load(Ordering::SeqCst);
@@ -392,7 +412,7 @@ pub fn set_dock_visible_hwnd(visible: bool) {
     unsafe {
         let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
         let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        if visible {
+        if visible && !is_flyout_visible() && !is_palette_visible() {
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,

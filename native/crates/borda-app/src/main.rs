@@ -180,16 +180,6 @@ fn main() {
                         let _ = config::save_config(&next);
                         on_cfg(next, cx);
                     }
-                    PaletteCommandId::TogglePalettePosition => {
-                        let mut next = shared_cfg.lock().clone();
-                        next.launcher_mode = if next.launcher_mode == "welded" {
-                            "floating".to_string()
-                        } else {
-                            "welded".to_string()
-                        };
-                        let _ = config::save_config(&next);
-                        on_cfg(next, cx);
-                    }
                     PaletteCommandId::OpenControlCenter => {
                         if let Some(fly_win) = *flyout_slot.lock() {
                             let _ = fly_win.update(cx, |flyout, window, cx| {

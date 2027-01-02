@@ -1,6 +1,7 @@
 use crate::win_bridge::{
-    dock_hwnd_val, get_cursor_pos_px, get_dock_window_rect, is_flyout_visible, is_palette_visible,
-    keep_dock_topmost, set_dock_visible_hwnd,
+    dock_hwnd_val, get_cursor_pos_px, get_dock_window_rect, is_dock_held_for_menu,
+    is_dock_visible, is_flyout_visible, is_palette_visible, keep_dock_topmost,
+    set_dock_visible_hwnd,
 };
 use borda_core::config::{BarMode, BordaConfig, Edge};
 use borda_core::events::{CoreEvent, EventSender};
@@ -83,7 +84,6 @@ pub fn start_shell_watcher(shared_cfg: Arc<Mutex<BordaConfig>>, events: EventSen
         let mut last_taskbar_guard = Instant::now();
         let mut is_fullscreen = false;
         let mut should_dodge = false;
-        let mut dock_visible = true;
         let mut edge_bump_since: Option<Instant> = None;
         let mut leave_since: Option<Instant> = None;
 
@@ -125,15 +125,19 @@ pub fn start_shell_watcher(shared_cfg: Arc<Mutex<BordaConfig>>, events: EventSen
             }
 
             // 2. Native Intellihide & Fullscreen Dodge (zero click-through hacks: pure SW_HIDE / SW_SHOWNOACTIVATE!)
-            let desired_visible = if is_fullscreen && cfg.hide_in_fullscreen {
+            // Menus are ALWAYS welded to the Dock, so whenever Palette or Flyout is open the Dock stays visible!
+            let dock_visible = is_dock_visible();
+            let desired_visible =
+                if is_palette_visible() || is_flyout_visible() || is_dock_held_for_menu() {
+                edge_bump_since = None;
+                leave_since = None;
+                true
+            } else if is_fullscreen && cfg.hide_in_fullscreen {
                 edge_bump_since = None;
                 leave_since = None;
                 false
             } else if cfg.mode == BarMode::Docked || !cfg.intellihide || !should_dodge {
                 edge_bump_since = None;
-                leave_since = None;
-                true
-            } else if is_palette_visible() || is_flyout_visible() {
                 leave_since = None;
                 true
             } else if let Some((cx, cy)) = get_cursor_pos_px() {
@@ -180,8 +184,7 @@ pub fn start_shell_watcher(shared_cfg: Arc<Mutex<BordaConfig>>, events: EventSen
             };
 
             if desired_visible != dock_visible {
-                dock_visible = desired_visible;
-                set_dock_visible_hwnd(dock_visible);
+                set_dock_visible_hwnd(desired_visible);
             }
 
             // 3. Periodic taskbar suppressor & topmost guard (~850ms)
@@ -190,7 +193,7 @@ pub fn start_shell_watcher(shared_cfg: Arc<Mutex<BordaConfig>>, events: EventSen
                 if HIDE_NATIVE_TASKBAR.load(Ordering::Relaxed) {
                     taskbar::ensure_native_taskbar_hidden();
                 }
-                if dock_visible && !is_fullscreen && !win_mgr::is_foreground_shell_overlay() {
+                if is_dock_visible() && !is_fullscreen && !win_mgr::is_foreground_shell_overlay() {
                     keep_dock_topmost();
                 }
             }
