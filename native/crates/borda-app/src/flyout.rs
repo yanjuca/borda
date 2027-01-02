@@ -148,6 +148,8 @@ fn flyout_dimensions(
     has_media: bool,
     has_brightness: bool,
     active_drawer: Option<CcDrawer>,
+    wifi_count: usize,
+    bt_count: usize,
 ) -> (f32, f32) {
     match mode {
         FlyoutMode::ControlCenter => {
@@ -160,15 +162,19 @@ fn flyout_dimensions(
                 h += 66.0;
             }
             match active_drawer {
-                Some(CcDrawer::Wifi) => h += 176.0,
-                Some(CcDrawer::Bluetooth) => h += 156.0,
+                Some(CcDrawer::Wifi) => {
+                    h += 58.0 + (wifi_count.clamp(1, 4) as f32) * 35.0;
+                }
+                Some(CcDrawer::Bluetooth) => {
+                    h += 58.0 + (bt_count.clamp(1, 4) as f32) * 35.0;
+                }
                 Some(CcDrawer::Tray) => h += 56.0,
                 Some(CcDrawer::Power) => h += 46.0,
                 None => {}
             }
             (376.0, h)
         }
-        FlyoutMode::Calendar => (368.0, 496.0),
+        FlyoutMode::Calendar => (368.0, 524.0),
         FlyoutMode::AppMenu(ctx) => {
             let rows = 3 + if ctx.hwnds.is_empty() { 0 } else { 1 };
             (236.0, (rows as f32) * 36.0 + 44.0)
@@ -216,6 +222,7 @@ pub struct FlyoutView {
     anim_seq: usize,
     drawer_anim_seq: usize,
     open_seq: usize,
+    hidden_blank: bool,
     closing: bool,
     active_drawer: Option<CcDrawer>,
     wifi_networks: Vec<WifiNetwork>,
@@ -278,6 +285,38 @@ impl FlyoutView {
         })
         .detach();
 
+        // Pre-warm Control Center telemetry/audio/media/wifi once on startup so the very first
+        // `Win+A` already knows the exact height (`has_brightness`, `has_media`) with zero mid-open jump!
+        cx.spawn(async move |this, cx| {
+            let (aud, med, net, ov, tray, wifis) = cx
+                .background_executor()
+                .spawn(async {
+                    let aud = audio::get_audio_state().ok();
+                    let med = media::get_media_state();
+                    let net = network::get_network_state();
+                    let ov = system::get_system_overview();
+                    let tray = systray::get_systray_items();
+                    let wifis = network::get_wifi_networks(false);
+                    (aud, med, net, ov, tray, wifis)
+                })
+                .await;
+            let _ = this.update(cx, |flyout, cx| {
+                flyout.audio = aud;
+                flyout.media_thumb = med
+                    .thumbnail_data_url
+                    .as_deref()
+                    .and_then(decode_png_data_url);
+                flyout.media = Some(med);
+                flyout.network = Some(net);
+                flyout.overview = Some(ov);
+                if !wifis.is_empty() {
+                    flyout.wifi_networks = wifis;
+                }
+                flyout.set_tray_items(tray, cx);
+            });
+        })
+        .detach();
+
         let focus_handle = cx.focus_handle();
         let _activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active()
@@ -303,6 +342,7 @@ impl FlyoutView {
             anim_seq: 0,
             drawer_anim_seq: 0,
             open_seq: 0,
+            hidden_blank: true,
             closing: false,
             active_drawer: None,
             wifi_networks: Vec::new(),
@@ -343,9 +383,32 @@ impl FlyoutView {
 
     pub fn dismiss_preview_if_open(&mut self, cx: &mut Context<Self>) {
         if self.is_showing_preview() {
+            self.hidden_blank = true;
             hide_flyout_hwnd();
             cx.notify();
         }
+    }
+
+    fn current_dimensions(&self, mode: &FlyoutMode) -> (f32, f32) {
+        let has_media = self.media.as_ref().is_some_and(|m| m.available);
+        let has_brightness = self
+            .overview
+            .as_ref()
+            .is_some_and(|o| o.brightness.supported);
+        let wifi_count = self.wifi_networks.len();
+        let bt_count = self
+            .overview
+            .as_ref()
+            .map(|o| o.bluetooth.devices.len())
+            .unwrap_or(0);
+        flyout_dimensions(
+            mode,
+            has_media,
+            has_brightness,
+            self.active_drawer,
+            wifi_count,
+            bt_count,
+        )
     }
 
     pub fn dismiss_animated(&mut self, cx: &mut Context<Self>) {
@@ -356,6 +419,7 @@ impl FlyoutView {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         (self.on_active_panel_changed)(None, cx);
         if !is_welded {
+            self.hidden_blank = true;
             (self.on_dock_fusion)(DockFusionSpec::none(), cx);
             hide_flyout_hwnd();
             cx.notify();
@@ -388,6 +452,7 @@ impl FlyoutView {
             let _ = this.update(cx, |flyout, cx| {
                 if flyout.open_seq == close_seq && flyout.closing {
                     flyout.closing = false;
+                    flyout.hidden_blank = true;
                     (flyout.on_active_panel_changed)(None, cx);
                     hide_flyout_hwnd();
                     cx.notify();
@@ -469,7 +534,8 @@ impl FlyoutView {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let req_seq = self.refresh_seq;
 
-        let (w, h) = flyout_dimensions(&self.mode, false, false, None);
+        let (w, h) = flyout_dimensions(&self.mode, false, false, None, 0, 0);
+        self.hidden_blank = false;
         self.target_panel_w = w;
         self.target_panel_h = h;
         let (px_x, px_y, px_w, px_h) =
@@ -642,15 +708,13 @@ impl FlyoutView {
             .unwrap_or(376.0);
 
         self.closing = false;
+        self.hidden_blank = true;
         self.active_drawer = None;
         self.cal_month_offset = 0;
         self.mode = mode.clone();
         self.open_seq = self.open_seq.wrapping_add(1);
-        self.anim_seq = self.anim_seq.wrapping_add(1);
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
-        let has_media = self.media.as_ref().is_some_and(|m| m.available);
-        let has_brightness = self.overview.as_ref().is_some_and(|o| o.brightness.supported);
-        let (w, h) = flyout_dimensions(&self.mode, has_media, has_brightness, self.active_drawer);
+        let (w, h) = self.current_dimensions(&self.mode);
 
         let (weld, actual_w, px_x, px_y, px_w, px_h) =
             self.compute_weld_and_rect(&self.mode, w, h, at_cursor, scale);
@@ -668,35 +732,26 @@ impl FlyoutView {
             FlyoutMode::ControlCenter => 620,
             _ => 320,
         };
-        (self.on_dock_fusion)(
-            if weld == WeldStyle::WeldedMonolith {
-                DockFusionSpec {
-                    min_w: Some(actual_w),
-                    anim_ms: open_ms,
-                    flat_seam: true,
-                }
-            } else {
-                DockFusionSpec::none()
-            },
-            cx,
-        );
-        (self.on_active_panel_changed)(
-            match &self.mode {
-                FlyoutMode::ControlCenter => Some(ActiveDockPanel::ControlCenter),
-                FlyoutMode::Calendar => Some(ActiveDockPanel::Calendar),
-                _ => None,
-            },
-            cx,
-        );
+        let fusion_spec = if weld == WeldStyle::WeldedMonolith {
+            DockFusionSpec {
+                min_w: Some(actual_w),
+                anim_ms: open_ms,
+                flat_seam: true,
+            }
+        } else {
+            DockFusionSpec::none()
+        };
+        let active_panel = match &self.mode {
+            FlyoutMode::ControlCenter => Some(ActiveDockPanel::ControlCenter),
+            FlyoutMode::Calendar => Some(ActiveDockPanel::Calendar),
+            _ => None,
+        };
         let win_handle = window.window_handle();
         let focus = self.focus_handle.clone();
         let target_open_seq = self.open_seq;
-        cx.notify();
 
-        // Dispatch SetWindowPos OUTSIDE the active Window/App borrow so GPUI's WM_SIZE
-        // callback updates viewport_size and D3D11 swapchain cleanly without clipping!
-        // IMPORTANT: guard by `open_seq` (NOT `refresh_seq`), because `refresh_control_center_async`
-        // below immediately bumps `refresh_seq`!
+        // Resize hidden HWND first, then arm `hidden_blank = false` + `anim_seq` + Dock fusion on
+        // the exact reveal frame so there is ZERO stale-frame flash and animation starts at t=0.0!
         cx.spawn(async move |this, cx| {
             let still_current = this
                 .update(cx, |flyout, _| flyout.open_seq == target_open_seq)
@@ -705,6 +760,15 @@ impl FlyoutView {
                 return;
             }
             move_resize_flyout_hwnd(px_x, px_y, px_w, px_h);
+            let _ = this.update(cx, |flyout, cx| {
+                if flyout.open_seq == target_open_seq {
+                    flyout.hidden_blank = false;
+                    flyout.anim_seq = flyout.anim_seq.wrapping_add(1);
+                    (flyout.on_dock_fusion)(fusion_spec, cx);
+                    (flyout.on_active_panel_changed)(active_panel, cx);
+                    cx.notify();
+                }
+            });
             reveal_flyout_hwnd(true);
             // Do NOT call `window.activate_window()` here: GPUI's Windows `activate()` runs
             // `set_window_placement()` on first activation, teleporting the HWND back to its
@@ -766,23 +830,19 @@ impl FlyoutView {
                 }
                 flyout.set_tray_items(tray, cx);
 
-                let has_media = flyout.media.as_ref().is_some_and(|m| m.available);
-                let has_brightness = flyout
-                    .overview
-                    .as_ref()
-                    .is_some_and(|o| o.brightness.supported);
-                let (w, h) = flyout_dimensions(
-                    &flyout.mode,
-                    has_media,
-                    has_brightness,
-                    flyout.active_drawer,
-                );
-                let (weld, actual_w, x, y, pw, ph) =
-                    flyout.compute_weld_and_rect(&flyout.mode, w, h, false, scale);
-                flyout.weld_style = weld;
-                flyout.target_panel_w = actual_w;
-                flyout.target_panel_h = h;
-                next_rect = Some((x, y, pw, ph));
+                let prev_h = flyout.target_panel_h;
+                let (w, h) = flyout.current_dimensions(&flyout.mode);
+                if (h - prev_h).abs() > 0.5 {
+                    let (weld, actual_w, x, y, pw, ph) =
+                        flyout.compute_weld_and_rect(&flyout.mode, w, h, false, scale);
+                    flyout.weld_style = weld;
+                    flyout.anim_from_w = actual_w;
+                    flyout.target_panel_w = actual_w;
+                    flyout.anim_from_h = prev_h;
+                    flyout.target_panel_h = h;
+                    flyout.anim_seq = flyout.anim_seq.wrapping_add(1);
+                    next_rect = Some((x, y, pw, ph));
+                }
                 cx.notify();
             });
             // Resize OUTSIDE this.update(...) so WM_SIZE is never dropped by re-entrancy!
@@ -851,19 +911,48 @@ impl FlyoutView {
         }
     }
 
-    fn refresh_wifi_networks_async(&mut self, trigger_scan: bool, cx: &mut Context<Self>) {
+    fn refresh_wifi_networks_async(
+        &mut self,
+        trigger_scan: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.wifi_scanning = true;
+        let scale = window.scale_factor() as f64;
+        let win_handle = window.window_handle();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let list = cx
                 .background_executor()
                 .spawn(async move { network::get_wifi_networks(trigger_scan) })
                 .await;
+            let mut next_rect: Option<(i32, i32, i32, i32)> = None;
             let _ = this.update(cx, |flyout, cx| {
                 flyout.wifi_networks = list;
                 flyout.wifi_scanning = false;
+                if is_flyout_visible() && flyout.active_drawer == Some(CcDrawer::Wifi) {
+                    let prev_h = flyout.target_panel_h;
+                    let (w, h) = flyout.current_dimensions(&flyout.mode);
+                    if (h - prev_h).abs() > 0.5 {
+                        let (weld, actual_w, x, y, pw, ph) =
+                            flyout.compute_weld_and_rect(&flyout.mode, w, h, false, scale);
+                        flyout.weld_style = weld;
+                        flyout.anim_from_w = actual_w;
+                        flyout.target_panel_w = actual_w;
+                        flyout.anim_from_h = prev_h;
+                        flyout.target_panel_h = h;
+                        flyout.anim_seq = flyout.anim_seq.wrapping_add(1);
+                        next_rect = Some((x, y, pw, ph));
+                    }
+                }
                 cx.notify();
             });
+            if let Some((px_x, px_y, px_w, px_h)) = next_rect {
+                move_resize_flyout_hwnd(px_x, px_y, px_w, px_h);
+                let _ = win_handle.update(cx, |_, window, _| {
+                    window.refresh();
+                });
+            }
             if trigger_scan {
                 cx.background_executor()
                     .timer(Duration::from_millis(1600))
@@ -872,12 +961,32 @@ impl FlyoutView {
                     .background_executor()
                     .spawn(async { network::get_wifi_networks(false) })
                     .await;
+                let mut next_rect2: Option<(i32, i32, i32, i32)> = None;
                 let _ = this.update(cx, |flyout, cx| {
                     if is_flyout_visible() && flyout.active_drawer == Some(CcDrawer::Wifi) {
                         flyout.wifi_networks = refreshed;
+                        let prev_h = flyout.target_panel_h;
+                        let (w, h) = flyout.current_dimensions(&flyout.mode);
+                        if (h - prev_h).abs() > 0.5 {
+                            let (weld, actual_w, x, y, pw, ph) =
+                                flyout.compute_weld_and_rect(&flyout.mode, w, h, false, scale);
+                            flyout.weld_style = weld;
+                            flyout.anim_from_w = actual_w;
+                            flyout.target_panel_w = actual_w;
+                            flyout.anim_from_h = prev_h;
+                            flyout.target_panel_h = h;
+                            flyout.anim_seq = flyout.anim_seq.wrapping_add(1);
+                            next_rect2 = Some((x, y, pw, ph));
+                        }
                         cx.notify();
                     }
                 });
+                if let Some((px_x, px_y, px_w, px_h)) = next_rect2 {
+                    move_resize_flyout_hwnd(px_x, px_y, px_w, px_h);
+                    let _ = win_handle.update(cx, |_, window, _| {
+                        window.refresh();
+                    });
+                }
             }
         })
         .detach();
@@ -894,16 +1003,11 @@ impl FlyoutView {
         self.drawer_anim_seq = self.drawer_anim_seq.wrapping_add(1);
 
         if next == Some(CcDrawer::Wifi) {
-            self.refresh_wifi_networks_async(true, cx);
+            self.refresh_wifi_networks_async(true, window, cx);
         }
 
         let scale = window.scale_factor() as f64;
-        let has_media = self.media.as_ref().is_some_and(|m| m.available);
-        let has_brightness = self
-            .overview
-            .as_ref()
-            .is_some_and(|o| o.brightness.supported);
-        let (w, next_h) = flyout_dimensions(&self.mode, has_media, has_brightness, self.active_drawer);
+        let (w, next_h) = self.current_dimensions(&self.mode);
         let (weld, actual_w, px_x, px_y, px_w, px_h) =
             self.compute_weld_and_rect(&self.mode, w, next_h, false, scale);
 
@@ -1290,8 +1394,10 @@ impl FlyoutView {
                                                 .hover(|s| s.bg(rgb(0x181820)))
                                                 .text_xs()
                                                 .text_color(rgb(0xa1a1aa))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    this.refresh_wifi_networks_async(true, cx);
+                                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                                    this.refresh_wifi_networks_async(
+                                                        true, window, cx,
+                                                    );
                                                 }))
                                                 .child("Atualizar"),
                                         )
@@ -3022,6 +3128,12 @@ impl Focusable for FlyoutView {
 
 impl Render for FlyoutView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.hidden_blank {
+            return div()
+                .size_full()
+                .bg(rgba(0x00000000))
+                .into_any_element();
+        }
         let mode = self.mode.clone();
         let open_seq = self.open_seq;
         let anim_seq = self.anim_seq;
@@ -3161,15 +3273,23 @@ impl Render for FlyoutView {
                                                     .flex_col()
                                                     .when(!is_top, |d| d.justify_start())
                                                     .when(is_top, |d| d.justify_end())
-                                                    .child(abyss_backdrop(abyss_phase, is_top))
                                                     .child(
                                                         div()
                                                             .relative()
                                                             .w(px(cur_w))
                                                             .h(px(panel_h))
-                                                            .p(px(16.0))
                                                             .opacity(content_opacity)
-                                                            .child(inner),
+                                                            .child(abyss_backdrop(
+                                                                abyss_phase,
+                                                                is_top,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .relative()
+                                                                    .size_full()
+                                                                    .p(px(16.0))
+                                                                    .child(inner),
+                                                            ),
                                                     ),
                                             )
                                             // 2) Concave InvertedCorner ears painted AFTER panel so their

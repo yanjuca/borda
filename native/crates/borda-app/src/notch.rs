@@ -201,17 +201,27 @@ pub fn abyss_backdrop(phase: f32, is_top: bool) -> impl IntoElement {
 
             // Subtle breathing pulse
             let breath = 0.90 + 0.10 * (phase * 0.65).sin();
-            let fade_zone = 60.0_f32.min(h * 0.35);
 
             let mut y = 3.0_f32;
             while y < h - 2.0 {
-                // Smooth cubic fade to 0.0 approaching the Dock seam so dots dissolve organically
-                let dist_to_dock = if is_top { y } else { (h - y).max(0.0) };
-                let dock_fade = if fade_zone > 1.0 {
-                    let t = (dist_to_dock / fade_zone).clamp(0.0, 1.0);
-                    t * t * (3.0 - 2.0 * t)
+                // Exact AbyssBackdrop.tsx gradient mask:
+                // 0%..52% from outer edge = full glow; 52%..80% = 1.0 -> 0.25; 80%..100% = 0.25 -> 0.0
+                // Guarantees a completely seamless dissolve into the OLED Dock with ZERO hard seam!
+                let frac_toward_dock = if is_top {
+                    (1.0 - y / h).clamp(0.0, 1.0)
                 } else {
+                    (y / h).clamp(0.0, 1.0)
+                };
+                let dock_fade = if frac_toward_dock <= 0.52 {
                     1.0
+                } else if frac_toward_dock <= 0.80 {
+                    let t = (frac_toward_dock - 0.52) / 0.28;
+                    let s = t * t * (3.0 - 2.0 * t);
+                    1.0 - 0.75 * s
+                } else {
+                    let t = (frac_toward_dock - 0.80) / 0.20;
+                    let s = t * t * (3.0 - 2.0 * t);
+                    0.25 * (1.0 - s)
                 };
 
                 if dock_fade > 0.01 {

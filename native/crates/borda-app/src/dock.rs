@@ -209,6 +209,7 @@ pub struct DockView {
     /// Smooth lateral monolith expansion state (120fps GPU width animation in lockstep with Palette/Flyout!)
     welded_fusion_min_w: Option<f32>,
     flat_seam: bool,
+    shrinking_back: bool,
     width_anim_from: f32,
     width_anim_to: f32,
     width_anim_ms: u64,
@@ -302,6 +303,7 @@ impl DockView {
             suppress_next_click: false,
             welded_fusion_min_w: None,
             flat_seam: false,
+            shrinking_back: false,
             width_anim_from: init_natural_w,
             width_anim_to: init_natural_w,
             width_anim_ms: 0,
@@ -354,9 +356,11 @@ impl DockView {
             let seq = self.width_anim_seq;
 
             if expanding {
+                self.shrinking_back = false;
                 // Grow invisible transparent HWND immediately so GPU pill expands smoothly inside it!
                 self.apply_dock_geometry(window, cx);
             } else if shrinking {
+                self.shrinking_back = true;
                 // Keep transparent HWND wide while GPU pill shrinks back, then trim cleanly!
                 let wait_ms = self.width_anim_ms + 15;
                 let win_handle = window.window_handle();
@@ -367,6 +371,7 @@ impl DockView {
                     let _ = win_handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |dock, cx| {
                             if dock.width_anim_seq == seq {
+                                dock.shrinking_back = false;
                                 dock.flat_seam = false;
                                 dock.width_anim_from = dock.width_anim_to;
                                 dock.width_anim_ms = 0;
@@ -496,6 +501,10 @@ impl DockView {
     }
 
     fn apply_dock_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Never abort or snap an in-flight GPU lateral shrink when focus/window events arrive!
+        if self.shrinking_back {
+            return;
+        }
         let hwnd = dock_hwnd_val();
         let monitor = taskbar::get_primary_monitor_bounds(hwnd);
         let scale = (window.scale_factor() as f64).max(0.5);

@@ -253,6 +253,7 @@ pub struct PaletteView {
     anim_from_w: f32,
     anim_from_h: f32,
     anim_seq: usize,
+    hidden_blank: bool,
     closing: bool,
     query: String,
     selected_idx: usize,
@@ -297,6 +298,7 @@ impl PaletteView {
             anim_from_w: 520.0,
             anim_from_h: 0.0,
             anim_seq: 0,
+            hidden_blank: true,
             closing: false,
             query: String::new(),
             selected_idx: 0,
@@ -643,23 +645,30 @@ impl PaletteView {
             panel_w
         };
         self.anim_from_h = 0.0;
-        self.anim_seq = self.anim_seq.wrapping_add(1);
+        self.hidden_blank = true;
 
-        (self.on_welded_changed)(self.fused_spec(open_ms), cx);
-
+        let fusion_spec = self.fused_spec(open_ms);
         let win_handle = window.window_handle();
         let focus = self.focus_handle.clone();
         let seq = self.open_seq;
-        cx.notify();
 
-        // Dispatch SetWindowPos OUTSIDE the active Window/App borrow so GPUI's WM_SIZE
-        // callback updates viewport_size and D3D11 swapchain cleanly!
+        // Dispatch SetWindowPos OUTSIDE the active Window/App borrow, then reveal and start BOTH
+        // Dock lateral growth & Palette liquid animation on the exact same frame (zero stale flash
+        // and zero headless flat-top Dock frame!).
         cx.spawn(async move |this, cx| {
             let still_current = this.update(cx, |p, _| p.open_seq == seq).unwrap_or(false);
             if !still_current {
                 return;
             }
             move_resize_palette_hwnd(px_x, px_y, px_w, px_h);
+            let _ = this.update(cx, |p, cx| {
+                if p.open_seq == seq {
+                    p.hidden_blank = false;
+                    p.anim_seq = p.anim_seq.wrapping_add(1);
+                    (p.on_welded_changed)(fusion_spec, cx);
+                    cx.notify();
+                }
+            });
             reveal_palette_hwnd();
             // Do NOT call `window.activate_window()` here: GPUI's Windows `activate()` runs
             // `set_window_placement()` on first activation, teleporting the HWND back to its
@@ -674,6 +683,7 @@ impl PaletteView {
 
     pub fn dismiss_immediate(&mut self, restore_prev: bool, cx: &mut Context<Self>) {
         self.closing = false;
+        self.hidden_blank = true;
         self.query.clear();
         self.selected_idx = 0;
         self.open_seq = self.open_seq.wrapping_add(1);
@@ -715,6 +725,7 @@ impl PaletteView {
             let _ = this.update(cx, |palette, cx| {
                 if palette.open_seq == close_seq && palette.closing {
                     palette.closing = false;
+                    palette.hidden_blank = true;
                     palette.query.clear();
                     palette.selected_idx = 0;
                     hide_palette_hwnd(restore_prev);
@@ -1511,9 +1522,16 @@ impl Focusable for PaletteView {
 
 impl Render for PaletteView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.hidden_blank {
+            return div()
+                .size_full()
+                .bg(rgba(0x00000000))
+                .into_any_element();
+        }
         let weld = self.weld;
         let edge = self.cfg.edge;
         let closing = self.closing;
+        let show_results = self.shows_results();
         let panel_w = self.target_panel_w;
         let panel_h = self.target_panel_h;
         let from_w = self.anim_from_w;
@@ -1533,6 +1551,10 @@ impl Render for PaletteView {
         let is_right = edge == Edge::Right;
         let is_vertical = is_left || is_right;
         let inverted_bottom = self.mode == PaletteMode::Launcher && edge == Edge::Bottom;
+        // Anchor content to bottom ONLY when expanding/retracting results above the fixed search bar;
+        // when emerging/retracting the bare 54px bar from behind the Dock, use `justify_start` so
+        // the top of the text is NEVER clipped during open/close!
+        let anchor_bottom_content = is_top || (inverted_bottom && show_results && from_h > 1.0 && !closing);
         let show_ears = weld == PaletteWeld::WeldedEars;
         let left_q = if is_top {
             CornerQuadrant::Tr
@@ -1656,10 +1678,10 @@ impl Render for PaletteView {
                                                 })
                                                 .flex()
                                                 .flex_col()
-                                                .when(!is_top && !inverted_bottom, |d| {
+                                                .when(!anchor_bottom_content, |d| {
                                                     d.justify_start()
                                                 })
-                                                .when(is_top || inverted_bottom, |d| {
+                                                .when(anchor_bottom_content, |d| {
                                                     d.justify_end()
                                                 })
                                                 .child(
