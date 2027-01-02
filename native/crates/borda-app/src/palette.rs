@@ -1,5 +1,6 @@
 use crate::assets::{FONT_SANS, ph_icon};
 use crate::calc::eval_math;
+use crate::dock::DockFusionSpec;
 use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, borda_bezier, inverted_corner};
 use crate::win_bridge::{
     configure_palette_hwnd, dock_hwnd_val, get_dock_window_rect, hide_flyout_hwnd,
@@ -249,6 +250,7 @@ pub struct PaletteView {
     weld: PaletteWeld,
     target_panel_w: f32,
     target_panel_h: f32,
+    anim_from_w: f32,
     anim_from_h: f32,
     anim_seq: usize,
     closing: bool,
@@ -263,7 +265,7 @@ pub struct PaletteView {
     clip_thumb_cache: HashMap<String, Arc<Image>>,
     focus_handle: FocusHandle,
     on_command: Arc<dyn Fn(PaletteCommandId, &mut App) + Send + Sync>,
-    on_welded_changed: Arc<dyn Fn(Option<f32>, &mut App) + Send + Sync>,
+    on_welded_changed: Arc<dyn Fn(DockFusionSpec, &mut App) + Send + Sync>,
     _activation_sub: Subscription,
 }
 
@@ -271,7 +273,7 @@ impl PaletteView {
     pub fn new(
         cfg: BordaConfig,
         on_command: Arc<dyn Fn(PaletteCommandId, &mut App) + Send + Sync>,
-        on_welded_changed: Arc<dyn Fn(Option<f32>, &mut App) + Send + Sync>,
+        on_welded_changed: Arc<dyn Fn(DockFusionSpec, &mut App) + Send + Sync>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -292,6 +294,7 @@ impl PaletteView {
             weld: PaletteWeld::WeldedMonolith,
             target_panel_w: 520.0,
             target_panel_h: SEARCH_ROW_H,
+            anim_from_w: 520.0,
             anim_from_h: 0.0,
             anim_seq: 0,
             closing: false,
@@ -438,11 +441,15 @@ impl PaletteView {
         (PaletteWeld::WeldedMonolith, fused_w, x, y, phys_w, phys_h)
     }
 
-    fn fused_min_width(&self) -> Option<f32> {
+    fn fused_spec(&self, anim_ms: u64) -> DockFusionSpec {
         if self.weld == PaletteWeld::WeldedMonolith {
-            Some(self.target_panel_w)
+            DockFusionSpec {
+                min_w: Some(self.target_panel_w),
+                anim_ms,
+                flat_seam: true,
+            }
         } else {
-            None
+            DockFusionSpec::none()
         }
     }
 
@@ -469,12 +476,14 @@ impl PaletteView {
         self.target_panel_w = next_w;
         self.target_panel_h = next_h;
         if animate {
+            self.anim_from_w = self.target_panel_w;
             self.anim_from_h = prev_h;
             self.anim_seq = self.anim_seq.wrapping_add(1);
         } else {
+            self.anim_from_w = self.target_panel_w;
             self.anim_from_h = next_h;
         }
-        (self.on_welded_changed)(self.fused_min_width(), cx);
+        (self.on_welded_changed)(self.fused_spec(360), cx);
 
         let win_handle = window.window_handle();
         let seq = self.open_seq;
@@ -609,22 +618,34 @@ impl PaletteView {
             }
         }
 
+        let scale = window.scale_factor() as f64;
+        let dock_start_w = get_dock_window_rect()
+            .map(|r| ((r[2] - r[0]).max(1) as f64 / scale.max(0.5)) as f32)
+            .unwrap_or(500.0);
         let row_count = if self.shows_results() {
             self.build_rows().len()
         } else {
             0
         };
         let panel_h = self.compute_desired_height(row_count);
-        let (weld, panel_w, px_x, px_y, px_w, px_h) =
-            self.compute_weld_and_rect(panel_h, window.scale_factor() as f64);
+        let (weld, panel_w, px_x, px_y, px_w, px_h) = self.compute_weld_and_rect(panel_h, scale);
 
+        let open_ms = match mode {
+            PaletteMode::Launcher => 420,
+            PaletteMode::Clipboard => 560,
+        };
         self.weld = weld;
         self.target_panel_w = panel_w;
         self.target_panel_h = panel_h;
+        self.anim_from_w = if weld == PaletteWeld::WeldedMonolith {
+            dock_start_w.min(panel_w)
+        } else {
+            panel_w
+        };
         self.anim_from_h = 0.0;
         self.anim_seq = self.anim_seq.wrapping_add(1);
 
-        (self.on_welded_changed)(self.fused_min_width(), cx);
+        (self.on_welded_changed)(self.fused_spec(open_ms), cx);
 
         let win_handle = window.window_handle();
         let focus = self.focus_handle.clone();
@@ -656,7 +677,7 @@ impl PaletteView {
         self.query.clear();
         self.selected_idx = 0;
         self.open_seq = self.open_seq.wrapping_add(1);
-        (self.on_welded_changed)(None, cx);
+        (self.on_welded_changed)(DockFusionSpec::none(), cx);
         hide_palette_hwnd(restore_prev);
         cx.notify();
     }
@@ -674,6 +695,17 @@ impl PaletteView {
             PaletteMode::Clipboard => 300,
         };
         let close_seq = self.open_seq;
+        // Start Dock shrinking back laterally IN LOCKSTEP with Palette retraction!
+        if self.weld == PaletteWeld::WeldedMonolith {
+            (self.on_welded_changed)(
+                DockFusionSpec {
+                    min_w: None,
+                    anim_ms: close_ms,
+                    flat_seam: true,
+                },
+                cx,
+            );
+        }
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -685,7 +717,6 @@ impl PaletteView {
                     palette.closing = false;
                     palette.query.clear();
                     palette.selected_idx = 0;
-                    (palette.on_welded_changed)(None, cx);
                     hide_palette_hwnd(restore_prev);
                     cx.notify();
                 }
@@ -1485,6 +1516,7 @@ impl Render for PaletteView {
         let closing = self.closing;
         let panel_w = self.target_panel_w;
         let panel_h = self.target_panel_h;
+        let from_w = self.anim_from_w;
         let from_h = self.anim_from_h;
         let anim_seq = self.anim_seq;
         let radius = if self.cfg.mode == BarMode::Docked {
@@ -1502,11 +1534,6 @@ impl Render for PaletteView {
         let is_vertical = is_left || is_right;
         let inverted_bottom = self.mode == PaletteMode::Launcher && edge == Edge::Bottom;
         let show_ears = weld == PaletteWeld::WeldedEars;
-        let total_w = if show_ears {
-            panel_w + EAR_SIZE * 2.0
-        } else {
-            panel_w
-        };
         let left_q = if is_top {
             CornerQuadrant::Tr
         } else {
@@ -1561,6 +1588,13 @@ impl Render for PaletteView {
                                 move |inner, delta| {
                                     let target_h = if closing { 0.0 } else { panel_h };
                                     let cur_h = (from_h + (target_h - from_h) * delta).max(1.0);
+                                    let cur_w = if closing {
+                                        (panel_w + (from_w - panel_w) * delta).max(120.0)
+                                    } else if from_h <= 1.0 {
+                                        (from_w + (panel_w - from_w) * delta).max(120.0)
+                                    } else {
+                                        panel_w
+                                    };
                                     let ear_p = if closing {
                                         1.0 - delta
                                     } else if from_h <= 1.0 {
@@ -1575,20 +1609,25 @@ impl Render for PaletteView {
                                     } else {
                                         1.0
                                     };
+                                    let row_w = if show_ears {
+                                        cur_w + EAR_SIZE * 2.0
+                                    } else {
+                                        cur_w
+                                    };
 
                                     div()
                                         .relative()
-                                        .w(px(total_w))
+                                        .w(px(row_w))
                                         .h(px(cur_h))
                                         .flex()
                                         .when(!is_top && !is_vertical, |d| d.items_end())
                                         .when(is_top, |d| d.items_start())
                                         .when(is_vertical, |d| d.items_center())
                                         .justify_center()
-                                        // 1) Main OLED panel body (painted first)
+                                        // 1) Main OLED panel body (painted first, grows laterally + vertically in lockstep with Dock!)
                                         .child(
                                             div()
-                                                .w(px(panel_w))
+                                                .w(px(cur_w))
                                                 .h(px(cur_h))
                                                 .overflow_hidden()
                                                 .bg(rgb(BG_OLED))
@@ -1625,7 +1664,7 @@ impl Render for PaletteView {
                                                 })
                                                 .child(
                                                     div()
-                                                        .w(px(panel_w))
+                                                        .w(px(cur_w))
                                                         .h(px(panel_h))
                                                         .opacity(content_opacity)
                                                         .child(inner),

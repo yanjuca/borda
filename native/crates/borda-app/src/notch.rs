@@ -170,12 +170,12 @@ pub fn inverted_corner(
 }
 
 /// Signature Borda Abyss halftone dot-matrix backdrop rendered on GPU (Prints 1 & 2).
-/// Two soft radial plumes illuminate a crisp 5.5px halftone dot grid in the corners while keeping
-/// the center pure OLED black for razor-sharp contrast.
-pub fn abyss_backdrop() -> impl IntoElement {
+/// Two gently orbiting radial plumes illuminate a crisp 5.5px halftone dot grid while smoothly
+/// feathering down to 0% alpha over the 56px approaching the Dock seam (zero abrupt cutoff!).
+pub fn abyss_backdrop(phase: f32, is_top: bool) -> impl IntoElement {
     canvas(
         |_bounds, _window, _cx| (),
-        |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
             let x0: f32 = bounds.origin.x.into();
             let y0: f32 = bounds.origin.y.into();
             let w: f32 = bounds.size.width.into();
@@ -188,57 +188,72 @@ pub fn abyss_backdrop() -> impl IntoElement {
             let dot_d = 2.1_f32;
             let radii = Corners::all(px(1.05));
 
-            // Two organic corner plumes (top-left & bottom-right, matching Prints 1 & 2!)
-            let p1x = w * 0.14;
-            let p1y = h * 0.16;
-            let r1x = (w * 0.42).max(60.0);
-            let r1y = (h * 0.42).max(60.0);
+            // Slow organic figure-8 plume orbits matching Borda Abyss underwater mist
+            let p1x = w * (0.18 + 0.14 * (phase * 0.52).sin());
+            let p1y = h * (0.20 + 0.11 * (phase * 0.41).cos());
+            let r1x = (w * 0.46).max(64.0);
+            let r1y = (h * 0.44).max(64.0);
 
-            let p2x = w * 0.88;
-            let p2y = h * 0.78;
-            let r2x = (w * 0.36).max(50.0);
-            let r2y = (h * 0.38).max(50.0);
+            let p2x = w * (0.82 + 0.13 * (phase * 0.45 + 1.4).cos());
+            let p2y = h * (0.64 + 0.12 * (phase * 0.37 + 0.8).sin());
+            let r2x = (w * 0.42).max(58.0);
+            let r2y = (h * 0.40).max(58.0);
+
+            // Subtle breathing pulse
+            let breath = 0.90 + 0.10 * (phase * 0.65).sin();
+            let fade_zone = 60.0_f32.min(h * 0.35);
 
             let mut y = 3.0_f32;
             while y < h - 2.0 {
-                let dy1 = (y - p1y) / r1y;
-                let dy2 = (y - p2y) / r2y;
-                let dy1_sq = dy1 * dy1;
-                let dy2_sq = dy2 * dy2;
-                if dy1_sq < 1.0 || dy2_sq < 1.0 {
-                    let mut x = 3.0_f32;
-                    while x < w - 2.0 {
-                        let dx1 = (x - p1x) / r1x;
-                        let d1 = dx1 * dx1 + dy1_sq;
-                        let a1 = if d1 < 1.0 {
-                            let f = 1.0 - d1;
-                            f * f * 0.25
-                        } else {
-                            0.0
-                        };
+                // Smooth cubic fade to 0.0 approaching the Dock seam so dots dissolve organically
+                let dist_to_dock = if is_top { y } else { (h - y).max(0.0) };
+                let dock_fade = if fade_zone > 1.0 {
+                    let t = (dist_to_dock / fade_zone).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                } else {
+                    1.0
+                };
 
-                        let dx2 = (x - p2x) / r2x;
-                        let d2 = dx2 * dx2 + dy2_sq;
-                        let a2 = if d2 < 1.0 {
-                            let f = 1.0 - d2;
-                            f * f * 0.18
-                        } else {
-                            0.0
-                        };
+                if dock_fade > 0.01 {
+                    let dy1 = (y - p1y) / r1y;
+                    let dy2 = (y - p2y) / r2y;
+                    let dy1_sq = dy1 * dy1;
+                    let dy2_sq = dy2 * dy2;
+                    if dy1_sq < 1.0 || dy2_sq < 1.0 {
+                        let mut x = 3.0_f32;
+                        while x < w - 2.0 {
+                            let dx1 = (x - p1x) / r1x;
+                            let d1 = dx1 * dx1 + dy1_sq;
+                            let a1 = if d1 < 1.0 {
+                                let f = 1.0 - d1;
+                                f * f * 0.26
+                            } else {
+                                0.0
+                            };
 
-                        let alpha = (a1 + a2).min(0.28);
-                        if alpha > 0.018 {
-                            let quad = fill(
-                                Bounds::new(
-                                    point(px(x0 + x), px(y0 + y)),
-                                    size(px(dot_d), px(dot_d)),
-                                ),
-                                hsla(0.0, 0.0, 0.92, alpha),
-                            )
-                            .corner_radii(radii);
-                            window.paint_quad(quad);
+                            let dx2 = (x - p2x) / r2x;
+                            let d2 = dx2 * dx2 + dy2_sq;
+                            let a2 = if d2 < 1.0 {
+                                let f = 1.0 - d2;
+                                f * f * 0.20
+                            } else {
+                                0.0
+                            };
+
+                            let alpha = ((a1 + a2) * breath * dock_fade).min(0.28);
+                            if alpha > 0.015 {
+                                let quad = fill(
+                                    Bounds::new(
+                                        point(px(x0 + x), px(y0 + y)),
+                                        size(px(dot_d), px(dot_d)),
+                                    ),
+                                    hsla(0.0, 0.0, 0.92, alpha),
+                                )
+                                .corner_radii(radii);
+                                window.paint_quad(quad);
+                            }
+                            x += step;
                         }
-                        x += step;
                     }
                 }
                 y += step;

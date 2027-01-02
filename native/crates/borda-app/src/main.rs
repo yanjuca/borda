@@ -14,7 +14,7 @@ use assets::BordaAssets;
 use borda_core::config::{self, BarMode, BordaConfig, load_or_create_config};
 use borda_core::events::{CoreEvent, create_event_bus};
 use borda_core::win::{clipboard, hotkeys, launcher, systray};
-use dock::{ActiveDockPanel, DockView};
+use dock::{ActiveDockPanel, DockFusionSpec, DockView};
 use flyout::{FlyoutMode, FlyoutView};
 use gpui::{
     App, AppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
@@ -203,13 +203,13 @@ fn main() {
                 })
             };
 
-            // Welded monolith bridge: flattens Dock's top/bottom border & expands laterally when needed!
-            let on_dock_welded: Arc<dyn Fn(Option<f32>, &mut App) + Send + Sync> = {
+            // Welded monolith bridge: flattens Dock's top/bottom border & animates lateral width smoothly!
+            let on_dock_welded: Arc<dyn Fn(DockFusionSpec, &mut App) + Send + Sync> = {
                 let dock_slot = Arc::clone(&dock_slot);
-                Arc::new(move |min_w: Option<f32>, cx: &mut App| {
+                Arc::new(move |spec: DockFusionSpec, cx: &mut App| {
                     if let Some(dock_win) = *dock_slot.lock() {
                         let _ = dock_win.update(cx, |dock, window, cx| {
-                            dock.set_welded_fusion(min_w, window, cx);
+                            dock.set_welded_fusion(spec, window, cx);
                         });
                     }
                 })

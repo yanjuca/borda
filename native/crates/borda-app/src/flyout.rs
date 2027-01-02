@@ -1,5 +1,5 @@
 use crate::assets::{FONT_DISPLAY, FONT_SANS, ph_icon};
-use crate::dock::ActiveDockPanel;
+use crate::dock::{ActiveDockPanel, DockFusionSpec};
 use crate::notch::{BG_OLED, BORDER_OLED, CornerQuadrant, abyss_backdrop, borda_bezier, inverted_corner};
 use crate::shell::{apply_native_shell, restore_native_shell};
 use crate::win_bridge::{
@@ -11,7 +11,7 @@ use base64::Engine as _;
 use borda_core::config::{self, BarMode, BordaConfig, Edge, PinnedApp};
 use borda_core::win::audio::{self, AudioState};
 use borda_core::win::media::{self, MediaState};
-use borda_core::win::network::{self, NetworkState};
+use borda_core::win::network::{self, NetworkState, WifiNetwork};
 use borda_core::win::notifications::{self, NotificationsState};
 use borda_core::win::system::{self, SystemOverview};
 use borda_core::win::systray::{self, TrayItem};
@@ -135,28 +135,36 @@ fn format_net_speed(bytes_per_sec: u64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CcDrawer {
+    Wifi,
+    Bluetooth,
+    Tray,
+    Power,
+}
+
 fn flyout_dimensions(
     mode: &FlyoutMode,
     has_media: bool,
     has_brightness: bool,
-    tray_expanded: bool,
-    power_expanded: bool,
+    active_drawer: Option<CcDrawer>,
 ) -> (f32, f32) {
     match mode {
         FlyoutMode::ControlCenter => {
-            // Exact Print 1 compact proportions: 28px pad + 64px tiles + 34px vol + 24px telemetry + 28px footer + gaps
+            // Exact Print 1 compact proportions: 32px pad + 62px tiles + 26px vol + 22px telemetry + 28px footer + gaps
             let mut h = 216.0;
             if has_brightness {
-                h += 34.0;
+                h += 38.0;
             }
             if has_media {
                 h += 66.0;
             }
-            if tray_expanded {
-                h += 54.0;
-            }
-            if power_expanded {
-                h += 44.0;
+            match active_drawer {
+                Some(CcDrawer::Wifi) => h += 176.0,
+                Some(CcDrawer::Bluetooth) => h += 156.0,
+                Some(CcDrawer::Tray) => h += 56.0,
+                Some(CcDrawer::Power) => h += 46.0,
+                None => {}
             }
             (376.0, h)
         }
@@ -203,11 +211,18 @@ pub struct FlyoutView {
     weld_style: WeldStyle,
     target_panel_w: f32,
     target_panel_h: f32,
+    anim_from_w: f32,
+    anim_from_h: f32,
+    anim_seq: usize,
+    drawer_anim_seq: usize,
     open_seq: usize,
     closing: bool,
-    tray_expanded: bool,
-    power_expanded: bool,
+    active_drawer: Option<CcDrawer>,
+    wifi_networks: Vec<WifiNetwork>,
+    wifi_scanning: bool,
+    wifi_connecting: Option<String>,
     cal_month_offset: i32,
+    abyss_phase: f32,
     last_blur_dismiss: Option<(Instant, ToggleKind)>,
     refresh_seq: u64,
     audio: Option<AudioState>,
@@ -222,7 +237,7 @@ pub struct FlyoutView {
     focus_handle: FocusHandle,
     on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
     on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
-    on_dock_fusion: Arc<dyn Fn(Option<f32>, &mut App) + Send + Sync>,
+    on_dock_fusion: Arc<dyn Fn(DockFusionSpec, &mut App) + Send + Sync>,
     on_active_panel_changed: Arc<dyn Fn(Option<ActiveDockPanel>, &mut App) + Send + Sync>,
     _activation_sub: Subscription,
 }
@@ -232,7 +247,7 @@ impl FlyoutView {
         cfg: BordaConfig,
         on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
         on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
-        on_dock_fusion: Arc<dyn Fn(Option<f32>, &mut App) + Send + Sync>,
+        on_dock_fusion: Arc<dyn Fn(DockFusionSpec, &mut App) + Send + Sync>,
         on_active_panel_changed: Arc<dyn Fn(Option<ActiveDockPanel>, &mut App) + Send + Sync>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -241,12 +256,18 @@ impl FlyoutView {
             configure_flyout_hwnd(hwnd);
         }
 
-        // Live 1s clock ticker ONLY while Calendar is open (0% idle cost!)
+        // Smooth ~30fps Abyss dot-matrix animation + live 1s Calendar clock ONLY while open (0% idle CPU!)
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
                 let keep_going = this.update(cx, |flyout, cx| {
-                    if is_flyout_visible() && matches!(flyout.mode, FlyoutMode::Calendar) {
+                    if is_flyout_visible()
+                        && !flyout.closing
+                        && matches!(flyout.mode, FlyoutMode::ControlCenter | FlyoutMode::Calendar)
+                    {
+                        flyout.abyss_phase = (flyout.abyss_phase + 0.033) % 628.3185;
                         cx.notify();
                     }
                 });
@@ -277,11 +298,18 @@ impl FlyoutView {
             weld_style: WeldStyle::Floating,
             target_panel_w: 376.0,
             target_panel_h: 360.0,
+            anim_from_w: 376.0,
+            anim_from_h: 0.0,
+            anim_seq: 0,
+            drawer_anim_seq: 0,
             open_seq: 0,
             closing: false,
-            tray_expanded: false,
-            power_expanded: false,
+            active_drawer: None,
+            wifi_networks: Vec::new(),
+            wifi_scanning: false,
+            wifi_connecting: None,
             cal_month_offset: 0,
+            abyss_phase: 0.0,
             last_blur_dismiss: None,
             refresh_seq: 0,
             audio: None,
@@ -328,7 +356,7 @@ impl FlyoutView {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         (self.on_active_panel_changed)(None, cx);
         if !is_welded {
-            (self.on_dock_fusion)(None, cx);
+            (self.on_dock_fusion)(DockFusionSpec::none(), cx);
             hide_flyout_hwnd();
             cx.notify();
             return;
@@ -338,7 +366,19 @@ impl FlyoutView {
             _ => 320,
         };
         self.closing = true;
+        self.anim_from_h = self.target_panel_h;
         self.open_seq = self.open_seq.wrapping_add(1);
+        self.anim_seq = self.anim_seq.wrapping_add(1);
+        if self.weld_style == WeldStyle::WeldedMonolith {
+            (self.on_dock_fusion)(
+                DockFusionSpec {
+                    min_w: None,
+                    anim_ms: close_ms,
+                    flat_seam: true,
+                },
+                cx,
+            );
+        }
         let close_seq = self.open_seq;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -348,7 +388,6 @@ impl FlyoutView {
             let _ = this.update(cx, |flyout, cx| {
                 if flyout.open_seq == close_seq && flyout.closing {
                     flyout.closing = false;
-                    (flyout.on_dock_fusion)(None, cx);
                     (flyout.on_active_panel_changed)(None, cx);
                     hide_flyout_hwnd();
                     cx.notify();
@@ -430,7 +469,7 @@ impl FlyoutView {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let req_seq = self.refresh_seq;
 
-        let (w, h) = flyout_dimensions(&self.mode, false, false, false, false);
+        let (w, h) = flyout_dimensions(&self.mode, false, false, None);
         self.target_panel_w = w;
         self.target_panel_h = h;
         let (px_x, px_y, px_w, px_h) =
@@ -566,7 +605,7 @@ impl FlyoutView {
     ) {
         // Strictly mutually exclusive with Command Palette / Clipboard!
         hide_palette_hwnd(false);
-        (self.on_dock_fusion)(None, cx);
+        (self.on_dock_fusion)(DockFusionSpec::none(), cx);
 
         let cur_kind = toggle_kind_of(&self.mode);
         let req_kind = toggle_kind_of(&mode);
@@ -597,33 +636,47 @@ impl FlyoutView {
             reveal_dock_for_menu();
         }
 
+        let scale = window.scale_factor() as f64;
+        let dock_start_w = get_dock_window_rect()
+            .map(|r| ((r[2] - r[0]).max(1) as f64 / scale.max(0.5)) as f32)
+            .unwrap_or(376.0);
+
         self.closing = false;
-        self.tray_expanded = false;
-        self.power_expanded = false;
+        self.active_drawer = None;
         self.cal_month_offset = 0;
         self.mode = mode.clone();
         self.open_seq = self.open_seq.wrapping_add(1);
+        self.anim_seq = self.anim_seq.wrapping_add(1);
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let has_media = self.media.as_ref().is_some_and(|m| m.available);
         let has_brightness = self.overview.as_ref().is_some_and(|o| o.brightness.supported);
-        let (w, h) = flyout_dimensions(
-            &self.mode,
-            has_media,
-            has_brightness,
-            self.tray_expanded,
-            self.power_expanded,
-        );
+        let (w, h) = flyout_dimensions(&self.mode, has_media, has_brightness, self.active_drawer);
 
         let (weld, actual_w, px_x, px_y, px_w, px_h) =
-            self.compute_weld_and_rect(&self.mode, w, h, at_cursor, window.scale_factor() as f64);
+            self.compute_weld_and_rect(&self.mode, w, h, at_cursor, scale);
         self.weld_style = weld;
         self.target_panel_w = actual_w;
         self.target_panel_h = h;
+        self.anim_from_w = if weld == WeldStyle::WeldedMonolith {
+            dock_start_w.min(actual_w)
+        } else {
+            actual_w
+        };
+        self.anim_from_h = 0.0;
+        let open_ms = match &self.mode {
+            FlyoutMode::Calendar => 720,
+            FlyoutMode::ControlCenter => 620,
+            _ => 320,
+        };
         (self.on_dock_fusion)(
             if weld == WeldStyle::WeldedMonolith {
-                Some(actual_w)
+                DockFusionSpec {
+                    min_w: Some(actual_w),
+                    anim_ms: open_ms,
+                    flat_seam: true,
+                }
             } else {
-                None
+                DockFusionSpec::none()
             },
             cx,
         );
@@ -679,7 +732,7 @@ impl FlyoutView {
         let scale = window.scale_factor() as f64;
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let (aud, med, net, ov, tray) = cx
+            let (aud, med, net, ov, tray, wifis) = cx
                 .background_executor()
                 .spawn(async {
                     let aud = audio::get_audio_state().ok();
@@ -687,7 +740,8 @@ impl FlyoutView {
                     let net = network::get_network_state();
                     let ov = system::get_system_overview();
                     let tray = systray::get_systray_items();
-                    (aud, med, net, ov, tray)
+                    let wifis = network::get_wifi_networks(false);
+                    (aud, med, net, ov, tray, wifis)
                 })
                 .await;
 
@@ -707,6 +761,9 @@ impl FlyoutView {
                 flyout.media = Some(med);
                 flyout.network = Some(net);
                 flyout.overview = Some(ov);
+                if !wifis.is_empty() {
+                    flyout.wifi_networks = wifis;
+                }
                 flyout.set_tray_items(tray, cx);
 
                 let has_media = flyout.media.as_ref().is_some_and(|m| m.available);
@@ -718,8 +775,7 @@ impl FlyoutView {
                     &flyout.mode,
                     has_media,
                     has_brightness,
-                    flyout.tray_expanded,
-                    flyout.power_expanded,
+                    flyout.active_drawer,
                 );
                 let (weld, actual_w, x, y, pw, ph) =
                     flyout.compute_weld_and_rect(&flyout.mode, w, h, false, scale);
@@ -795,30 +851,89 @@ impl FlyoutView {
         }
     }
 
-    fn sync_cc_height_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_wifi_networks_async(&mut self, trigger_scan: bool, cx: &mut Context<Self>) {
+        self.wifi_scanning = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let list = cx
+                .background_executor()
+                .spawn(async move { network::get_wifi_networks(trigger_scan) })
+                .await;
+            let _ = this.update(cx, |flyout, cx| {
+                flyout.wifi_networks = list;
+                flyout.wifi_scanning = false;
+                cx.notify();
+            });
+            if trigger_scan {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1600))
+                    .await;
+                let refreshed = cx
+                    .background_executor()
+                    .spawn(async { network::get_wifi_networks(false) })
+                    .await;
+                let _ = this.update(cx, |flyout, cx| {
+                    if is_flyout_visible() && flyout.active_drawer == Some(CcDrawer::Wifi) {
+                        flyout.wifi_networks = refreshed;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_cc_drawer(&mut self, target: CcDrawer, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if self.active_drawer == Some(target) {
+            None
+        } else {
+            Some(target)
+        };
+        let prev_h = self.target_panel_h;
+        self.active_drawer = next;
+        self.drawer_anim_seq = self.drawer_anim_seq.wrapping_add(1);
+
+        if next == Some(CcDrawer::Wifi) {
+            self.refresh_wifi_networks_async(true, cx);
+        }
+
         let scale = window.scale_factor() as f64;
         let has_media = self.media.as_ref().is_some_and(|m| m.available);
         let has_brightness = self
             .overview
             .as_ref()
             .is_some_and(|o| o.brightness.supported);
-        let (w, h) = flyout_dimensions(
-            &self.mode,
-            has_media,
-            has_brightness,
-            self.tray_expanded,
-            self.power_expanded,
-        );
+        let (w, next_h) = flyout_dimensions(&self.mode, has_media, has_brightness, self.active_drawer);
         let (weld, actual_w, px_x, px_y, px_w, px_h) =
-            self.compute_weld_and_rect(&self.mode, w, h, false, scale);
+            self.compute_weld_and_rect(&self.mode, w, next_h, false, scale);
+
+        let shrinking = next_h < prev_h - 0.5;
         self.weld_style = weld;
+        self.anim_from_w = actual_w;
         self.target_panel_w = actual_w;
-        self.target_panel_h = h;
+        self.anim_from_h = prev_h;
+        self.target_panel_h = next_h;
+        self.anim_seq = self.anim_seq.wrapping_add(1);
+
         let win_handle = window.window_handle();
-        let seq = self.open_seq;
+        let oseq = self.open_seq;
+        let aseq = self.anim_seq;
+        cx.notify();
+
         cx.spawn(async move |this, cx| {
+            // When shrinking a drawer, wait for the 360ms liquid retract to finish BEFORE trimming HWND!
+            if shrinking {
+                cx.background_executor()
+                    .timer(Duration::from_millis(365))
+                    .await;
+            }
             let still_open = this
-                .update(cx, |f, _| f.open_seq == seq && is_flyout_visible() && !f.closing)
+                .update(cx, |f, _| {
+                    f.open_seq == oseq
+                        && (!shrinking || f.anim_seq == aseq)
+                        && is_flyout_visible()
+                        && !f.closing
+                })
                 .unwrap_or(false);
             if !still_open {
                 return;
@@ -837,21 +952,27 @@ impl FlyoutView {
             .as_ref()
             .and_then(|o| o.wifi_radio_on)
             .unwrap_or_else(|| self.network.as_ref().is_some_and(|n| n.connected));
-        let net_label = self
-            .network
-            .as_ref()
-            .map(|n| {
-                if n.connected {
-                    if !n.adapter_name.is_empty() {
-                        truncate_str(&n.adapter_name, 14)
+        let connected_ssid = self
+            .wifi_networks
+            .iter()
+            .find(|w| w.connected)
+            .map(|w| truncate_str(&w.ssid, 14));
+        let net_label = connected_ssid.unwrap_or_else(|| {
+            self.network
+                .as_ref()
+                .map(|n| {
+                    if n.connected {
+                        if !n.adapter_name.is_empty() {
+                            truncate_str(&n.adapter_name, 14)
+                        } else {
+                            n.connection_type.clone()
+                        }
                     } else {
-                        n.connection_type.clone()
+                        "Desconectado".to_string()
                     }
-                } else {
-                    "Desconectado".to_string()
-                }
-            })
-            .unwrap_or_else(|| "Rede".to_string());
+                })
+                .unwrap_or_else(|| "Rede".to_string())
+        });
         let net_rx = self
             .network
             .as_ref()
@@ -866,11 +987,12 @@ impl FlyoutView {
             .overview
             .as_ref()
             .is_some_and(|o| o.bluetooth.available);
-        let bt_count = self
+        let bt_devices = self
             .overview
             .as_ref()
-            .map(|o| o.bluetooth.devices.iter().filter(|d| d.connected).count())
-            .unwrap_or(0);
+            .map(|o| o.bluetooth.devices.clone())
+            .unwrap_or_default();
+        let bt_count = bt_devices.iter().filter(|d| d.connected).count();
         let bt_label = if !bt_avail && !bt_on {
             "Indisponível".to_string()
         } else if bt_count > 0 {
@@ -903,8 +1025,15 @@ impl FlyoutView {
         let media_thumb = self.media_thumb.clone();
         let tray_items = self.tray_items.clone();
         let tray_count = tray_items.len();
-        let tray_expanded = self.tray_expanded;
-        let power_expanded = self.power_expanded;
+        let active_drawer = self.active_drawer;
+        let wifi_drawer_open = active_drawer == Some(CcDrawer::Wifi);
+        let bt_drawer_open = active_drawer == Some(CcDrawer::Bluetooth);
+        let tray_expanded = active_drawer == Some(CcDrawer::Tray);
+        let power_expanded = active_drawer == Some(CcDrawer::Power);
+        let drawer_seq = self.drawer_anim_seq;
+        let wifi_networks = self.wifi_networks.clone();
+        let wifi_scanning = self.wifi_scanning;
+        let wifi_connecting = self.wifi_connecting.clone();
         let telemetry = self.overview.as_ref().map(|o| o.telemetry.clone());
         let battery = self.overview.as_ref().map(|o| o.battery.clone());
 
@@ -996,11 +1125,31 @@ impl FlyoutView {
                                             ),
                                     ),
                             )
-                            .child(ph_icon(
-                                "icons/caret-down.svg",
-                                13.0,
-                                if wifi_on { 0x52525b } else { 0x52525b },
-                            )),
+                            .child(
+                                div()
+                                    .id("cc-wifi-chevron")
+                                    .size(px(26.0))
+                                    .rounded(px(8.0))
+                                    .hover(|s| {
+                                        s.bg(if wifi_on { rgb(0xe4e4e7) } else { rgb(0x1d1d25) })
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_cc_drawer(CcDrawer::Wifi, window, cx);
+                                    }))
+                                    .child(ph_icon(
+                                        if wifi_drawer_open {
+                                            "icons/caret-up.svg"
+                                        } else {
+                                            "icons/caret-down.svg"
+                                        },
+                                        13.0,
+                                        if wifi_on { 0x3f3f46 } else { 0x71717a },
+                                    )),
+                            ),
                     )
                     .child(
                         div()
@@ -1069,9 +1218,366 @@ impl FlyoutView {
                                             ),
                                     ),
                             )
-                            .child(ph_icon("icons/caret-down.svg", 13.0, 0x52525b)),
+                            .child(
+                                div()
+                                    .id("cc-bt-chevron")
+                                    .size(px(26.0))
+                                    .rounded(px(8.0))
+                                    .hover(|s| {
+                                        s.bg(if bt_on { rgb(0xe4e4e7) } else { rgb(0x1d1d25) })
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_cc_drawer(CcDrawer::Bluetooth, window, cx);
+                                    }))
+                                    .child(ph_icon(
+                                        if bt_drawer_open {
+                                            "icons/caret-up.svg"
+                                        } else {
+                                            "icons/caret-down.svg"
+                                        },
+                                        13.0,
+                                        if bt_on { 0x3f3f46 } else { 0x71717a },
+                                    )),
+                            ),
                     ),
             )
+            // 1b) Animated Expandable Wi-Fi Networks Drawer
+            .when(wifi_drawer_open, |d| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(9.0))
+                        .rounded(px(14.0))
+                        .bg(rgb(0x0b0b0f))
+                        .border_1()
+                        .border_color(rgb(0x18181f))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .font_family(FONT_DISPLAY)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xe4e4e7))
+                                        .child(if wifi_scanning {
+                                            "Buscando redes Wi-Fi..."
+                                        } else {
+                                            "Redes Wi-Fi disponíveis"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("wifi-rescan")
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(6.0))
+                                                .hover(|s| s.bg(rgb(0x181820)))
+                                                .text_xs()
+                                                .text_color(rgb(0xa1a1aa))
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.refresh_wifi_networks_async(true, cx);
+                                                }))
+                                                .child("Atualizar"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("wifi-open-settings")
+                                                .size(px(22.0))
+                                                .rounded(px(6.0))
+                                                .hover(|s| s.bg(rgb(0x181820)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.dismiss_animated(cx);
+                                                    system::open_ms_settings(
+                                                        "ms-settings:network-wifi",
+                                                    );
+                                                }))
+                                                .child(ph_icon(
+                                                    "icons/arrow-square-out.svg",
+                                                    13.0,
+                                                    0x71717a,
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .when(wifi_networks.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .py(px(14.0))
+                                    .flex()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgb(0x52525b))
+                                    .child(if wifi_scanning {
+                                        "Procurando redes próximas..."
+                                    } else {
+                                        "Nenhuma rede Wi-Fi encontrada"
+                                    }),
+                            )
+                        })
+                        .children(wifi_networks.into_iter().take(4).enumerate().map(|(i, net)| {
+                            let is_conn = net.connected;
+                            let is_busy = wifi_connecting.as_deref() == Some(net.ssid.as_str());
+                            let net_c = net.clone();
+                            div()
+                                .id(("wifi-net", i))
+                                .h(px(30.0))
+                                .px(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(if is_conn {
+                                    rgb(0x16161d)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(|s| s.bg(rgb(0x1b1b24)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    if net_c.connected {
+                                        this.wifi_connecting = Some(net_c.ssid.clone());
+                                        cx.notify();
+                                        this.run_bg_and_refresh_cc(
+                                            || {
+                                                let _ = network::disconnect_wifi();
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    } else if net_c.secured && !net_c.has_profile {
+                                        this.dismiss_animated(cx);
+                                        system::open_ms_settings("ms-settings:network-wifi");
+                                    } else {
+                                        let ssid = net_c.ssid.clone();
+                                        let prof = if net_c.has_profile {
+                                            Some(if net_c.profile_name.is_empty() {
+                                                net_c.ssid.clone()
+                                            } else {
+                                                net_c.profile_name.clone()
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        let sec = net_c.secured;
+                                        this.wifi_connecting = Some(ssid.clone());
+                                        cx.notify();
+                                        this.run_bg_and_refresh_cc(
+                                            move || {
+                                                let _ = network::connect_wifi(
+                                                    &ssid,
+                                                    prof.as_deref(),
+                                                    None,
+                                                    sec,
+                                                );
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(ph_icon(
+                                            "icons/wifi-high.svg",
+                                            14.0,
+                                            if is_conn { 0xffffff } else { 0x71717a },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if is_conn {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_conn {
+                                                    rgb(0xffffff)
+                                                } else {
+                                                    rgb(0xd4d4d8)
+                                                })
+                                                .child(truncate_str(&net.ssid, 24)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_xs()
+                                        .text_color(if is_conn {
+                                            rgb(0xa1a1aa)
+                                        } else {
+                                            rgb(0x52525b)
+                                        })
+                                        .child(if is_busy {
+                                            "Conectando...".to_string()
+                                        } else if is_conn {
+                                            "Conectado".to_string()
+                                        } else {
+                                            format!("{}%", net.signal_quality)
+                                        }),
+                                )
+                        }))
+                        .with_animation(
+                            ("cc-wifi-drawer-anim", drawer_seq),
+                            Animation::new(Duration::from_millis(360)).with_easing(borda_bezier),
+                            |el, d| el.opacity(d).mt(px((1.0 - d) * -6.0)),
+                        ),
+                )
+            })
+            // 1c) Animated Expandable Bluetooth Devices Drawer
+            .when(bt_drawer_open, |d| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(9.0))
+                        .rounded(px(14.0))
+                        .bg(rgb(0x0b0b0f))
+                        .border_1()
+                        .border_color(rgb(0x18181f))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .font_family(FONT_DISPLAY)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xe4e4e7))
+                                        .child("Dispositivos Bluetooth"),
+                                )
+                                .child(
+                                    div()
+                                        .id("bt-open-settings")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(rgb(0x181820)))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_xs()
+                                        .text_color(rgb(0xa1a1aa))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.dismiss_animated(cx);
+                                            system::open_ms_settings("ms-settings:bluetooth");
+                                        }))
+                                        .child("Config.")
+                                        .child(ph_icon(
+                                            "icons/arrow-square-out.svg",
+                                            12.0,
+                                            0x71717a,
+                                        )),
+                                ),
+                        )
+                        .when(bt_devices.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .py(px(14.0))
+                                    .flex()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgb(0x52525b))
+                                    .child(if !bt_avail {
+                                        "Bluetooth indisponível neste dispositivo"
+                                    } else if !bt_on {
+                                        "Ative o Bluetooth para ver dispositivos"
+                                    } else {
+                                        "Nenhum dispositivo pareado encontrado"
+                                    }),
+                            )
+                        })
+                        .children(bt_devices.into_iter().take(4).enumerate().map(|(i, dev)| {
+                            let is_conn = dev.connected;
+                            div()
+                                .id(("bt-dev", i))
+                                .h(px(30.0))
+                                .px(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(if is_conn {
+                                    rgb(0x16161d)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(|s| s.bg(rgb(0x1b1b24)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.dismiss_animated(cx);
+                                    system::open_ms_settings("ms-settings:bluetooth");
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(ph_icon(
+                                            "icons/bluetooth.svg",
+                                            14.0,
+                                            if is_conn { 0xffffff } else { 0x71717a },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if is_conn {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_conn {
+                                                    rgb(0xffffff)
+                                                } else {
+                                                    rgb(0xd4d4d8)
+                                                })
+                                                .child(truncate_str(&dev.name, 24)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if is_conn {
+                                            rgb(0xa1a1aa)
+                                        } else {
+                                            rgb(0x52525b)
+                                        })
+                                        .child(if is_conn { "Conectado" } else { "Pareado" }),
+                                )
+                        }))
+                        .with_animation(
+                            ("cc-bt-drawer-anim", drawer_seq),
+                            Animation::new(Duration::from_millis(360)).with_easing(borda_bezier),
+                            |el, d| el.opacity(d).mt(px((1.0 - d) * -6.0)),
+                        ),
+                )
+            })
             // 2) Minimalist Volume Slider (exact Print 1: icon + thin track + white thumb + % + output icon)
             .child(
                 div()
@@ -1519,7 +2025,7 @@ impl FlyoutView {
                                             {
                                                 hide_flyout_hwnd();
                                                 (this.on_active_panel_changed)(None, cx);
-                                                (this.on_dock_fusion)(None, cx);
+                                                (this.on_dock_fusion)(DockFusionSpec::none(), cx);
                                                 cx.notify();
                                                 return;
                                             }
@@ -1530,7 +2036,7 @@ impl FlyoutView {
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     hide_flyout_hwnd();
                                     (this.on_active_panel_changed)(None, cx);
-                                    (this.on_dock_fusion)(None, cx);
+                                    (this.on_dock_fusion)(DockFusionSpec::none(), cx);
                                     let id_c = item_id.clone();
                                     let exe_c = exe.clone();
                                     std::thread::spawn(move || {
@@ -1548,7 +2054,12 @@ impl FlyoutView {
                                 } else {
                                     div().text_xs().text_color(rgb(0xd4d4d8)).child(initial)
                                 })
-                        })),
+                        }))
+                        .with_animation(
+                            ("cc-tray-drawer-anim", drawer_seq),
+                            Animation::new(Duration::from_millis(360)).with_easing(borda_bezier),
+                            |el, d| el.opacity(d).mt(px((1.0 - d) * 6.0)),
+                        ),
                 )
             })
             // 7) Expandable Power Actions Strip (toggled by Power icon in footer!)
@@ -1629,6 +2140,11 @@ impl FlyoutView {
                                     let _ = system::power_action("shutdown");
                                 }))
                                 .child("Desligar"),
+                        )
+                        .with_animation(
+                            ("cc-power-drawer-anim", drawer_seq),
+                            Animation::new(Duration::from_millis(360)).with_easing(borda_bezier),
+                            |el, d| el.opacity(d).mt(px((1.0 - d) * 6.0)),
                         ),
                 )
             })
@@ -1646,14 +2162,17 @@ impl FlyoutView {
                             .px(px(6.0))
                             .py(px(4.0))
                             .rounded(px(8.0))
+                            .bg(if tray_expanded {
+                                rgb(0x181820)
+                            } else {
+                                rgba(0x00000000)
+                            })
                             .hover(|s| s.bg(rgb(0x16161b)))
                             .flex()
                             .items_center()
                             .gap(px(5.0))
                             .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.tray_expanded = !this.tray_expanded;
-                                this.sync_cc_height_async(window, cx);
-                                cx.notify();
+                                this.toggle_cc_drawer(CcDrawer::Tray, window, cx);
                             }))
                             .child(ph_icon(
                                 if tray_expanded {
@@ -1662,13 +2181,17 @@ impl FlyoutView {
                                     "icons/caret-up.svg"
                                 },
                                 13.0,
-                                0xa1a1aa,
+                                if tray_expanded { 0xffffff } else { 0xa1a1aa },
                             ))
                             .child(
                                 div()
                                     .font_family(FONT_DISPLAY)
                                     .text_xs()
-                                    .text_color(rgb(0xa1a1aa))
+                                    .text_color(if tray_expanded {
+                                        rgb(0xffffff)
+                                    } else {
+                                        rgb(0xa1a1aa)
+                                    })
                                     .child(tray_count.to_string()),
                             )
                             .into_any_element()
@@ -1710,9 +2233,7 @@ impl FlyoutView {
                                     .items_center()
                                     .justify_center()
                                     .on_click(cx.listener(|this, _ev, window, cx| {
-                                        this.power_expanded = !this.power_expanded;
-                                        this.sync_cc_height_async(window, cx);
-                                        cx.notify();
+                                        this.toggle_cc_drawer(CcDrawer::Power, window, cx);
                                     }))
                                     .child(ph_icon(
                                         "icons/power.svg",
@@ -2503,11 +3024,15 @@ impl Render for FlyoutView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.mode.clone();
         let open_seq = self.open_seq;
+        let anim_seq = self.anim_seq;
         let closing = self.closing;
         let weld = self.weld_style;
         let edge = self.cfg.edge;
         let panel_w = self.target_panel_w;
         let panel_h = self.target_panel_h;
+        let from_w = self.anim_from_w;
+        let from_h = self.anim_from_h;
+        let abyss_phase = self.abyss_phase;
 
         let body = match mode {
             FlyoutMode::ControlCenter => self.render_control_center(cx).into_any_element(),
@@ -2523,6 +3048,9 @@ impl Render for FlyoutView {
                 FlyoutMode::Calendar => Duration::from_millis(340),
                 _ => Duration::from_millis(320),
             }
+        } else if from_h > 1.0 {
+            // Smooth drawer expand / retract inside Control Center!
+            Duration::from_millis(360)
         } else {
             match &self.mode {
                 FlyoutMode::Calendar => Duration::from_millis(720),
@@ -2532,7 +3060,7 @@ impl Render for FlyoutView {
         };
 
         // Welded Liquid Notch Mode (Prints 1 & 2): emerges seamlessly out of the Dock edge
-        // with GPU concave InvertedCorner fillets and zero seam line!
+        // with GPU concave InvertedCorner fillets, animated Abyss mist, and zero seam line!
         if !matches!(weld, WeldStyle::Floating) {
             let is_top = edge == Edge::Top;
             let show_ears = weld == WeldStyle::WeldedEars;
@@ -2545,12 +3073,6 @@ impl Render for FlyoutView {
                 CornerQuadrant::Tl
             } else {
                 CornerQuadrant::Bl
-            };
-
-            let total_w = if show_ears {
-                panel_w + EAR_SIZE * 2.0
-            } else {
-                panel_w
             };
 
             return div()
@@ -2577,26 +3099,51 @@ impl Render for FlyoutView {
                                 .h_full()
                                 .child(body)
                                 .with_animation(
-                                    ("flyout-liquid-anim", open_seq),
+                                    ("flyout-liquid-anim", anim_seq),
                                     Animation::new(anim_duration).with_easing(borda_bezier),
                                     move |inner, delta| {
-                                        let p = if closing { 1.0 - delta } else { delta };
-                                        let cur_h = (panel_h * p).max(1.0);
-                                        let content_opacity = ((p - 0.12) / 0.88).clamp(0.0, 1.0);
+                                        let target_h = if closing { 0.0 } else { panel_h };
+                                        let cur_h = (from_h + (target_h - from_h) * delta).max(1.0);
+                                        let cur_w = if closing {
+                                            (panel_w + (from_w - panel_w) * delta).max(160.0)
+                                        } else if from_h <= 1.0 {
+                                            (from_w + (panel_w - from_w) * delta).max(160.0)
+                                        } else {
+                                            panel_w
+                                        };
+                                        let ear_p = if closing {
+                                            1.0 - delta
+                                        } else if from_h <= 1.0 {
+                                            delta
+                                        } else {
+                                            1.0
+                                        };
+                                        let content_opacity = if closing {
+                                            (1.0 - delta * 1.25).clamp(0.0, 1.0)
+                                        } else if from_h <= 1.0 {
+                                            ((delta - 0.12) / 0.88).clamp(0.0, 1.0)
+                                        } else {
+                                            1.0
+                                        };
+                                        let row_w = if show_ears {
+                                            cur_w + EAR_SIZE * 2.0
+                                        } else {
+                                            cur_w
+                                        };
 
                                         div()
                                             .relative()
-                                            .w(px(total_w))
+                                            .w(px(row_w))
                                             .h(px(cur_h))
                                             .flex()
                                             .when(!is_top, |d| d.items_end())
                                             .when(is_top, |d| d.items_start())
                                             .justify_center()
-                                            // 1) Main OLED panel body (painted first, with Abyss dot-matrix!)
+                                            // 1) Main OLED panel body (painted first, with live animated Abyss mist!)
                                             .child(
                                                 div()
                                                     .relative()
-                                                    .w(px(panel_w))
+                                                    .w(px(cur_w))
                                                     .h(px(cur_h))
                                                     .overflow_hidden()
                                                     .bg(rgb(BG_OLED))
@@ -2614,11 +3161,11 @@ impl Render for FlyoutView {
                                                     .flex_col()
                                                     .when(!is_top, |d| d.justify_start())
                                                     .when(is_top, |d| d.justify_end())
-                                                    .child(abyss_backdrop())
+                                                    .child(abyss_backdrop(abyss_phase, is_top))
                                                     .child(
                                                         div()
                                                             .relative()
-                                                            .w(px(panel_w))
+                                                            .w(px(cur_w))
                                                             .h(px(panel_h))
                                                             .p(px(16.0))
                                                             .opacity(content_opacity)
@@ -2635,7 +3182,7 @@ impl Render for FlyoutView {
                                                         .left(px(0.0))
                                                         .when(!is_top, |e| e.bottom(px(0.0)))
                                                         .when(is_top, |e| e.top(px(0.0)))
-                                                        .child(inverted_corner(left_q, EAR_SIZE, p)),
+                                                        .child(inverted_corner(left_q, EAR_SIZE, ear_p)),
                                                 )
                                                 .child(
                                                     div()
@@ -2643,7 +3190,7 @@ impl Render for FlyoutView {
                                                         .right(px(0.0))
                                                         .when(!is_top, |e| e.bottom(px(0.0)))
                                                         .when(is_top, |e| e.top(px(0.0)))
-                                                        .child(inverted_corner(right_q, EAR_SIZE, p)),
+                                                        .child(inverted_corner(right_q, EAR_SIZE, ear_p)),
                                                 )
                                             })
                                     },

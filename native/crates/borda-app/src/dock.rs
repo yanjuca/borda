@@ -1,6 +1,6 @@
 use crate::assets::{FONT_DISPLAY, FONT_SANS, ph_icon};
 use crate::flyout::{AppMenuContext, FlyoutMode, FlyoutView, WindowPreviewContext};
-use crate::notch::{BG_OLED, BORDER_OLED};
+use crate::notch::{BG_OLED, BORDER_OLED, borda_bezier};
 use crate::win_bridge::{
     configure_dock_hwnd, current_local_time_hm, dock_hwnd_val, get_cursor_pos_px,
     get_dock_window_rect, get_flyout_window_rect, hwnd_from_window, position_dock_hwnd_physical,
@@ -12,10 +12,10 @@ use borda_core::win::launcher;
 use borda_core::win::taskbar;
 use borda_core::win::windows::{self as win_mgr, WindowInfo, WindowSnapshot};
 use gpui::{
-    App, ClickEvent, Context, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowHandle, div, img,
-    prelude::FluentBuilder as _, px, rgb, rgba,
+    Animation, AnimationExt as _, App, ClickEvent, Context, FontWeight, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, WindowHandle, div, img, prelude::FluentBuilder as _, px, rgb, rgba,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -176,6 +176,23 @@ pub enum ActiveDockPanel {
     Calendar,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DockFusionSpec {
+    pub min_w: Option<f32>,
+    pub anim_ms: u64,
+    pub flat_seam: bool,
+}
+
+impl DockFusionSpec {
+    pub fn none() -> Self {
+        Self {
+            min_w: None,
+            anim_ms: 260,
+            flat_seam: false,
+        }
+    }
+}
+
 pub struct DockView {
     cfg: BordaConfig,
     clock: SharedString,
@@ -189,9 +206,13 @@ pub struct DockView {
     hover_seq: u64,
     drag_state: Option<DragReorderState>,
     suppress_next_click: bool,
-    /// When `Some(min_w)`, the Dock fuses into a single seamless monolith with the active panel
-    /// (stripping its top/bottom border & corners and expanding laterally to at least `min_w`!).
+    /// Smooth lateral monolith expansion state (120fps GPU width animation in lockstep with Palette/Flyout!)
     welded_fusion_min_w: Option<f32>,
+    flat_seam: bool,
+    width_anim_from: f32,
+    width_anim_to: f32,
+    width_anim_ms: u64,
+    width_anim_seq: usize,
     active_panel: Option<ActiveDockPanel>,
     flyout_window: WindowHandle<FlyoutView>,
     on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
@@ -265,6 +286,7 @@ impl DockView {
         };
         let groups = build_dock_groups(&cfg, &initial_snapshot);
 
+        let init_natural_w = (groups.len().max(1) as f32) * 44.0 + 128.0;
         let mut this = Self {
             clock: SharedString::from(current_local_time_hm(cfg.clock_24h)),
             cfg,
@@ -279,6 +301,11 @@ impl DockView {
             drag_state: None,
             suppress_next_click: false,
             welded_fusion_min_w: None,
+            flat_seam: false,
+            width_anim_from: init_natural_w,
+            width_anim_to: init_natural_w,
+            width_anim_ms: 0,
+            width_anim_seq: 0,
             active_panel: None,
             flyout_window,
             on_config_changed,
@@ -296,17 +323,89 @@ impl DockView {
         cx.notify();
     }
 
+    fn natural_pill_width(&self) -> f32 {
+        (self.groups.len().max(1) as f32) * 44.0 + 128.0
+    }
+
     pub fn set_welded_fusion(
         &mut self,
-        min_w: Option<f32>,
+        spec: DockFusionSpec,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.welded_fusion_min_w != min_w {
-            self.welded_fusion_min_w = min_w;
-            self.apply_dock_geometry(window, cx);
+        let natural_w = self.natural_pill_width();
+        let next_w = match spec.min_w {
+            Some(mw) => natural_w.max(mw),
+            None => natural_w,
+        };
+        let prev_w = self.width_anim_to.max(natural_w);
+        let width_changed = (next_w - prev_w).abs() > 0.5;
+        let expanding = next_w > prev_w + 0.5;
+        let shrinking = next_w + 0.5 < prev_w;
+
+        self.welded_fusion_min_w = spec.min_w;
+        self.flat_seam = spec.flat_seam;
+
+        if width_changed && self.cfg.mode == BarMode::Pill && !matches!(self.cfg.edge, Edge::Left | Edge::Right) {
+            self.width_anim_from = prev_w;
+            self.width_anim_to = next_w;
+            self.width_anim_ms = spec.anim_ms.max(120);
+            self.width_anim_seq = self.width_anim_seq.wrapping_add(1);
+            let seq = self.width_anim_seq;
+
+            if expanding {
+                // Grow invisible transparent HWND immediately so GPU pill expands smoothly inside it!
+                self.apply_dock_geometry(window, cx);
+            } else if shrinking {
+                // Keep transparent HWND wide while GPU pill shrinks back, then trim cleanly!
+                let wait_ms = self.width_anim_ms + 15;
+                let win_handle = window.window_handle();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(wait_ms))
+                        .await;
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |dock, cx| {
+                            if dock.width_anim_seq == seq {
+                                dock.flat_seam = false;
+                                dock.width_anim_from = dock.width_anim_to;
+                                dock.width_anim_ms = 0;
+                                dock.apply_dock_geometry(window, cx);
+                                cx.notify();
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
             cx.notify();
+            return;
         }
+
+        // Width unchanged (e.g. Dock already wide enough): if closing with flat_seam, release seam after anim
+        if !spec.min_w.is_some() && spec.flat_seam && spec.anim_ms > 0 {
+            self.width_anim_seq = self.width_anim_seq.wrapping_add(1);
+            let seq = self.width_anim_seq;
+            let wait_ms = spec.anim_ms + 10;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait_ms))
+                    .await;
+                let _ = this.update(cx, |dock, cx| {
+                    if dock.width_anim_seq == seq {
+                        dock.flat_seam = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.width_anim_from = next_w;
+            self.width_anim_to = next_w;
+            self.width_anim_ms = 0;
+            self.apply_dock_geometry(window, cx);
+        }
+        cx.notify();
     }
 
     pub fn set_active_panel(&mut self, panel: Option<ActiveDockPanel>, cx: &mut Context<Self>) {
@@ -423,7 +522,12 @@ impl DockView {
             let natural_w = item_count * 44.0 + 128.0;
             let expanded_w = match self.welded_fusion_min_w {
                 Some(min_w) => natural_w.max(min_w as f64),
-                None => natural_w,
+                None => {
+                    self.width_anim_from = natural_w as f32;
+                    self.width_anim_to = natural_w as f32;
+                    self.width_anim_ms = 0;
+                    natural_w
+                }
             };
             let w = expanded_w.min((monitor.width as f64 / scale) - 24.0);
             (w, 52.0)
@@ -630,56 +734,44 @@ impl Render for DockView {
         let dragging_idx = self.drag_state.filter(|d| d.active).map(|d| d.current_idx);
         let groups = self.groups.clone();
 
-        let fused = self.welded_fusion_min_w.is_some();
+        let fused = self.flat_seam || self.welded_fusion_min_w.is_some();
         let fused_bottom = fused && self.cfg.edge == Edge::Bottom;
         let fused_top = fused && self.cfg.edge == Edge::Top;
         let cc_open = self.active_panel == Some(ActiveDockPanel::ControlCenter);
         let cal_open = self.active_panel == Some(ActiveDockPanel::Calendar);
+        let animate_pill_w = !is_docked && !is_vertical && self.width_anim_ms > 0;
+        let from_w = self.width_anim_from;
+        let to_w = self.width_anim_to;
+        let anim_ms = self.width_anim_ms;
+        let anim_seq = self.width_anim_seq;
 
-        div()
-            .size_full()
-            .font_family(FONT_SANS)
-            .bg(rgba(0x00000000))
-            .on_mouse_move(cx.listener(Self::on_dock_mouse_move))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
-                    this.finish_drag_reorder(cx);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
-                    this.open_flyout(FlyoutMode::BarMenu, true, cx);
-                }),
-            )
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .when(is_vertical, |d| d.flex_col())
-                    .items_center()
-                    .justify_between()
-                    .px(px(if is_vertical { 5.0 } else { 10.0 }))
-                    .py(px(if is_vertical { 10.0 } else { 4.0 }))
-                    .bg(rgb(BG_OLED))
-                    .border_color(rgb(BORDER_OLED))
-                    .when(!fused_bottom && !fused_top, |d| {
-                        d.border_1().rounded(px(radius))
-                    })
-                    .when(fused_bottom, |d| {
-                        d.border_l_1()
-                            .border_r_1()
-                            .border_b_1()
-                            .rounded_b(px(radius))
-                    })
-                    .when(fused_top, |d| {
-                        d.border_l_1()
-                            .border_r_1()
-                            .border_t_1()
-                            .rounded_t(px(radius))
-                    })
-                    .text_color(rgb(0xf4f4f5))
+        let pill_surface = div()
+            .h_full()
+            .when(!animate_pill_w, |d| d.w_full())
+            .flex()
+            .when(is_vertical, |d| d.flex_col())
+            .items_center()
+            .justify_between()
+            .px(px(if is_vertical { 5.0 } else { 10.0 }))
+            .py(px(if is_vertical { 10.0 } else { 4.0 }))
+            .bg(rgb(BG_OLED))
+            .border_color(rgb(BORDER_OLED))
+            .when(!fused_bottom && !fused_top, |d| {
+                d.border_1().rounded(px(radius))
+            })
+            .when(fused_bottom, |d| {
+                d.border_l_1()
+                    .border_r_1()
+                    .border_b_1()
+                    .rounded_b(px(radius))
+            })
+            .when(fused_top, |d| {
+                d.border_l_1()
+                    .border_r_1()
+                    .border_t_1()
+                    .rounded_t(px(radius))
+            })
+            .text_color(rgb(0xf4f4f5))
                     // Left: Control Center toggle (Phosphor List when closed -> SlidersHorizontal when open!)
                     .child(
                         div()
@@ -868,7 +960,40 @@ impl Render for DockView {
                                 this.open_flyout(FlyoutMode::Calendar, false, cx);
                             }))
                             .child(self.clock.clone()),
-                    ),
+                    );
+
+        let root = div()
+            .size_full()
+            .font_family(FONT_SANS)
+            .bg(rgba(0x00000000))
+            .flex()
+            .justify_center()
+            .items_center()
+            .on_mouse_move(cx.listener(Self::on_dock_mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                    this.finish_drag_reorder(cx);
+                }),
             )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                    this.open_flyout(FlyoutMode::BarMenu, true, cx);
+                }),
+            );
+
+        if animate_pill_w {
+            root.child(pill_surface.with_animation(
+                ("dock-width-anim", anim_seq),
+                Animation::new(Duration::from_millis(anim_ms)).with_easing(borda_bezier),
+                move |el, delta| {
+                    let cur_w = (from_w + (to_w - from_w) * delta).max(120.0);
+                    el.w(px(cur_w))
+                },
+            ))
+        } else {
+            root.child(pill_surface)
+        }
     }
 }
