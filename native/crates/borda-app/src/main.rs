@@ -339,14 +339,7 @@ fn main() {
                     },
                     move |window, cx| {
                         cx.new(|cx| {
-                            DockView::new(
-                                cfg_for_dock,
-                                palette_window,
-                                flyout_window,
-                                on_cfg_dock,
-                                window,
-                                cx,
-                            )
+                            DockView::new(cfg_for_dock, flyout_window, on_cfg_dock, window, cx)
                         })
                     },
                 )

@@ -24,7 +24,7 @@ use gpui::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 #[derive(Debug, Clone)]
@@ -163,6 +163,20 @@ enum WeldStyle {
     WeldedFlush,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleKind {
+    ControlCenter,
+    Calendar,
+}
+
+fn toggle_kind_of(mode: &FlyoutMode) -> Option<ToggleKind> {
+    match mode {
+        FlyoutMode::ControlCenter => Some(ToggleKind::ControlCenter),
+        FlyoutMode::Calendar => Some(ToggleKind::Calendar),
+        _ => None,
+    }
+}
+
 pub struct FlyoutView {
     cfg: BordaConfig,
     mode: FlyoutMode,
@@ -171,6 +185,7 @@ pub struct FlyoutView {
     target_panel_h: f32,
     open_seq: usize,
     closing: bool,
+    last_blur_dismiss: Option<(Instant, ToggleKind)>,
     refresh_seq: u64,
     audio: Option<AudioState>,
     media: Option<MediaState>,
@@ -208,6 +223,9 @@ impl FlyoutView {
                 && !this.closing
                 && !matches!(this.mode, FlyoutMode::WindowPreview(_))
             {
+                if let Some(kind) = toggle_kind_of(&this.mode) {
+                    this.last_blur_dismiss = Some((Instant::now(), kind));
+                }
                 this.dismiss_animated(cx);
             }
         });
@@ -220,6 +238,7 @@ impl FlyoutView {
             target_panel_h: 360.0,
             open_seq: 0,
             closing: false,
+            last_blur_dismiss: None,
             refresh_seq: 0,
             audio: None,
             media: None,
@@ -503,17 +522,25 @@ impl FlyoutView {
         hide_palette_hwnd(false);
         (self.on_reset_dock_fusion)(cx);
 
-        let same_toggle = is_flyout_visible()
-            && !self.closing
-            && matches!(
-                (&self.mode, &mode),
-                (FlyoutMode::ControlCenter, FlyoutMode::ControlCenter)
-                    | (FlyoutMode::Calendar, FlyoutMode::Calendar)
-            );
-        if same_toggle {
+        let cur_kind = toggle_kind_of(&self.mode);
+        let req_kind = toggle_kind_of(&mode);
+
+        // Toggle closed if clicking the same icon/hotkey while already open!
+        if is_flyout_visible() && !self.closing && cur_kind.is_some() && cur_kind == req_kind {
+            self.last_blur_dismiss = None;
             self.dismiss_animated(cx);
             return;
         }
+
+        // If clicking the same Dock icon (e.g. Clock or CC) caused WM_ACTIVATE(WA_INACTIVE) on
+        // mouse-down right before mouse-up `on_click`, let the close finish instead of re-opening!
+        if let (Some(rk), Some((at, bk))) = (req_kind, self.last_blur_dismiss) {
+            if rk == bk && at.elapsed() < Duration::from_millis(380) {
+                self.last_blur_dismiss = None;
+                return;
+            }
+        }
+        self.last_blur_dismiss = None;
 
         if is_flyout_visible() {
             hide_flyout_hwnd();

@@ -1,7 +1,5 @@
 use crate::flyout::{AppMenuContext, FlyoutMode, FlyoutView, WindowPreviewContext};
 use crate::notch::{BG_OLED, BORDER_OLED};
-use crate::palette::{PaletteMode, PaletteView};
-use crate::shell::restore_native_shell;
 use crate::win_bridge::{
     configure_dock_hwnd, current_local_time_hm, dock_hwnd_val, get_cursor_pos_px,
     get_dock_window_rect, get_flyout_window_rect, hwnd_from_window, position_dock_hwnd_physical,
@@ -185,7 +183,6 @@ pub struct DockView {
     drag_state: Option<DragReorderState>,
     suppress_next_click: bool,
     welded_fusion: bool,
-    palette_window: WindowHandle<PaletteView>,
     flyout_window: WindowHandle<FlyoutView>,
     on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
 }
@@ -193,7 +190,6 @@ pub struct DockView {
 impl DockView {
     pub fn new(
         cfg: BordaConfig,
-        palette_window: WindowHandle<PaletteView>,
         flyout_window: WindowHandle<FlyoutView>,
         on_config_changed: Arc<dyn Fn(BordaConfig, &mut App) + Send + Sync>,
         window: &mut Window,
@@ -273,7 +269,6 @@ impl DockView {
             drag_state: None,
             suppress_next_click: false,
             welded_fusion: false,
-            palette_window,
             flyout_window,
             on_config_changed,
         };
@@ -397,11 +392,11 @@ impl DockView {
                 (monitor.width as f64 / scale, 48.0)
             }
         } else if is_vertical {
-            let h = (item_count * 44.0 + 152.0).min((monitor.height as f64 / scale) - 24.0);
+            let h = (item_count * 44.0 + 108.0).min((monitor.height as f64 / scale) - 24.0);
             (54.0, h)
         } else {
-            // Exact tight fit: 20px outer pad + N*44px icons + 10px gap + ~152px utility cluster
-            let w = (item_count * 44.0 + 178.0).min((monitor.width as f64 / scale) - 24.0);
+            // Exact tight fit: 24px outer pad + 32px left CC + N*44px icons + 56px right clock + gaps
+            let w = (item_count * 44.0 + 128.0).min((monitor.width as f64 / scale) - 24.0);
             (w, 52.0)
         };
 
@@ -506,12 +501,6 @@ impl DockView {
         });
     }
 
-    fn toggle_palette(&self, mode: PaletteMode, cx: &mut Context<Self>) {
-        let _ = self.palette_window.update(cx, |palette, window, cx| {
-            palette.open_mode(mode, window, cx);
-        });
-    }
-
     fn open_flyout(&self, mode: FlyoutMode, at_cursor: bool, cx: &mut Context<Self>) {
         let _ = self.flyout_window.update(cx, |flyout, window, cx| {
             flyout.open_mode(mode, at_cursor, window, cx);
@@ -571,7 +560,7 @@ impl DockView {
             if drag.active {
                 let pinned_count = self.cfg.pinned_apps.len();
                 if pinned_count > 1 {
-                    let slot = ((axis - 12.0) / 44.0).floor().max(0.0) as usize;
+                    let slot = ((axis - 52.0) / 44.0).floor().max(0.0) as usize;
                     let target = slot.min(pinned_count - 1);
                     if target != drag.current_idx && drag.current_idx < pinned_count {
                         let item = self.cfg.pinned_apps.remove(drag.current_idx);
@@ -658,7 +647,60 @@ impl Render for DockView {
                             .rounded_t(px(radius))
                     })
                     .text_color(rgb(0xf4f4f5))
-                    // App Icons Strip (Pinned + Running Windows)
+                    // Left: Control Center toggle button (exact Prints 1, 2, 3 placement!)
+                    .child(
+                        div()
+                            .id("dock-btn-cc")
+                            .size(px(32.0))
+                            .rounded(px(9.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(rgb(0x1f1f23)))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.open_flyout(FlyoutMode::ControlCenter, false, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.5))
+                                    .child(
+                                        div()
+                                            .w(px(14.0))
+                                            .h(px(4.0))
+                                            .rounded(px(99.0))
+                                            .bg(rgb(0x3f3f46))
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .px(px(1.0))
+                                            .child(
+                                                div()
+                                                    .size(px(3.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(rgb(0xf4f4f5)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(14.0))
+                                            .h(px(4.0))
+                                            .rounded(px(99.0))
+                                            .bg(rgb(0x3f3f46))
+                                            .flex()
+                                            .items_center()
+                                            .px(px(1.0))
+                                            .child(
+                                                div()
+                                                    .size(px(3.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(rgb(0xa1a1aa)),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Center: App Icons Strip (Pinned + Running Windows)
                     .child(
                         div()
                             .flex()
@@ -681,8 +723,8 @@ impl Render for DockView {
                                 let is_pinned = g.is_pinned;
                                 let is_dragged = dragging_idx == Some(idx);
 
-                                // 120fps cosine wave scale based on icon slot center
-                                let slot_center = 10.0 + (idx as f32) * 44.0 + 20.0;
+                                // 120fps cosine wave scale based on icon slot center (offset by left CC button)
+                                let slot_center = 52.0 + (idx as f32) * 44.0 + 20.0;
                                 let scale = if is_dragged {
                                     1.16
                                 } else {
@@ -805,151 +847,21 @@ impl Render for DockView {
                                     )
                             })),
                     )
-                    // Compact Utility Cluster (crisp geometric icons -> zero broken Windows glyphs!)
+                    // Right: Clock (toggles Calendar & Notifications)
                     .child(
                         div()
-                            .flex()
-                            .when(is_vertical, |d| d.flex_col())
-                            .items_center()
-                            .gap(px(4.0))
-                            // Launcher 2x2 grid icon
-                            .child(
-                                div()
-                                    .id("dock-btn-launcher")
-                                    .size(px(28.0))
-                                    .rounded(px(9.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(rgb(0x1f1f23)))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.toggle_palette(PaletteMode::Launcher, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.5))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(px(2.5))
-                                                    .child(div().size(px(4.5)).rounded(px(1.5)).bg(rgb(0xd4d4d8)))
-                                                    .child(div().size(px(4.5)).rounded(px(1.5)).bg(rgb(0xd4d4d8))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(px(2.5))
-                                                    .child(div().size(px(4.5)).rounded(px(1.5)).bg(rgb(0xd4d4d8)))
-                                                    .child(div().size(px(4.5)).rounded(px(1.5)).bg(rgb(0x71717a))),
-                                            ),
-                                    ),
-                            )
-                            // Clipboard geometric card icon
-                            .child(
-                                div()
-                                    .id("dock-btn-clipboard")
-                                    .size(px(28.0))
-                                    .rounded(px(9.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(rgb(0x1f1f23)))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.toggle_palette(PaletteMode::Clipboard, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(11.0))
-                                            .h(px(13.0))
-                                            .rounded(px(2.5))
-                                            .border_1()
-                                            .border_color(rgb(0xa1a1aa))
-                                            .flex()
-                                            .flex_col()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(2.0))
-                                            .child(div().w(px(5.0)).h(px(1.5)).rounded(px(1.0)).bg(rgb(0xd4d4d8)))
-                                            .child(div().w(px(5.0)).h(px(1.5)).rounded(px(1.0)).bg(rgb(0x71717a))),
-                                    ),
-                            )
-                            // Control Center geometric toggle-sliders icon
-                            .child(
-                                div()
-                                    .id("dock-btn-cc")
-                                    .size(px(28.0))
-                                    .rounded(px(9.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(rgb(0x1f1f23)))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.open_flyout(FlyoutMode::ControlCenter, false, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(3.0))
-                                            .child(
-                                                div()
-                                                    .w(px(13.0))
-                                                    .h(px(4.0))
-                                                    .rounded(px(99.0))
-                                                    .bg(rgb(0x3f3f46))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_end()
-                                                    .px(px(1.0))
-                                                    .child(div().size(px(3.0)).rounded(px(99.0)).bg(rgb(0xf4f4f5))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(13.0))
-                                                    .h(px(4.0))
-                                                    .rounded(px(99.0))
-                                                    .bg(rgb(0x3f3f46))
-                                                    .flex()
-                                                    .items_center()
-                                                    .px(px(1.0))
-                                                    .child(div().size(px(3.0)).rounded(px(99.0)).bg(rgb(0xa1a1aa))),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("dock-btn-clock")
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(9.0))
-                                    .hover(|s| s.bg(rgb(0x1f1f23)))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf4f4f5))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.open_flyout(FlyoutMode::Calendar, false, cx);
-                                    }))
-                                    .child(self.clock.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id("dock-btn-quit")
-                                    .size(px(26.0))
-                                    .rounded(px(8.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(rgb(0x3f1d24)))
-                                    .text_xs()
-                                    .text_color(rgb(0x71717a))
-                                    .on_click(|_ev, _w, cx| {
-                                        restore_native_shell();
-                                        cx.quit();
-                                    })
-                                    .child("✕"),
-                            ),
+                            .id("dock-btn-clock")
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .rounded(px(9.0))
+                            .hover(|s| s.bg(rgb(0x1f1f23)))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf4f4f5))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.open_flyout(FlyoutMode::Calendar, false, cx);
+                            }))
+                            .child(self.clock.clone()),
                     ),
             )
     }
