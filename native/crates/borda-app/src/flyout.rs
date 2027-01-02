@@ -16,10 +16,10 @@ use borda_core::win::taskbar;
 use borda_core::win::windows::{self as win_mgr, WindowInfo};
 use gpui::{
     Animation, AnimationExt as _, App, Context, FocusHandle, Focusable, FontWeight, Image,
-    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Window, div,
-    ease_out_quint, img, prelude::FluentBuilder as _, px, rgb, rgba,
+    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseUpEvent,
+    ObjectFit, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, Window, div, ease_out_quint, img,
+    prelude::FluentBuilder as _, px, rgb, rgba,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,6 +47,7 @@ pub enum FlyoutMode {
     ControlCenter,
     Calendar,
     AppMenu(AppMenuContext),
+    TrayMenu(TrayItem),
     BarMenu,
     WindowPreview(WindowPreviewContext),
 }
@@ -143,6 +144,7 @@ fn flyout_dimensions(mode: &FlyoutMode, has_media: bool, has_brightness: bool, h
             let rows = 3 + if ctx.hwnds.is_empty() { 0 } else { 1 };
             (236.0, (rows as f32) * 36.0 + 44.0)
         }
+        FlyoutMode::TrayMenu(_) => (236.0, 166.0),
         FlyoutMode::BarMenu => (236.0, 214.0),
         FlyoutMode::WindowPreview(ctx) => {
             let count = ctx.windows.len().clamp(1, 3) as f32;
@@ -414,14 +416,16 @@ impl FlyoutView {
             self.compute_anchored_rect(w, h, at_cursor, window.scale_factor() as f64);
         let win_handle = window.window_handle();
         let focus = self.focus_handle.clone();
-        let req_seq = self.refresh_seq;
+        let target_open_seq = self.open_seq;
         cx.notify();
 
         // Dispatch SetWindowPos OUTSIDE the active Window/App borrow so GPUI's WM_SIZE
         // callback updates viewport_size and D3D11 swapchain cleanly without clipping!
+        // IMPORTANT: guard by `open_seq` (NOT `refresh_seq`), because `refresh_control_center_async`
+        // below immediately bumps `refresh_seq`!
         cx.spawn(async move |this, cx| {
             let still_current = this
-                .update(cx, |flyout, _| flyout.refresh_seq == req_seq)
+                .update(cx, |flyout, _| flyout.open_seq == target_open_seq)
                 .unwrap_or(false);
             if !still_current {
                 return;
@@ -439,7 +443,10 @@ impl FlyoutView {
         match mode {
             FlyoutMode::ControlCenter => self.refresh_control_center_async(window, cx),
             FlyoutMode::Calendar => self.refresh_notifications_async(cx),
-            FlyoutMode::AppMenu(_) | FlyoutMode::BarMenu | FlyoutMode::WindowPreview(_) => {}
+            FlyoutMode::AppMenu(_)
+            | FlyoutMode::TrayMenu(_)
+            | FlyoutMode::BarMenu
+            | FlyoutMode::WindowPreview(_) => {}
         }
     }
 
@@ -993,6 +1000,7 @@ impl FlyoutView {
                             let item_id = item.id.clone();
                             let pid = item.pid;
                             let exe = item.exe_path.clone();
+                            let item_for_right = item.clone();
                             div()
                                 .id(("tray-item", idx))
                                 .size(px(30.0))
@@ -1002,6 +1010,24 @@ impl FlyoutView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .on_mouse_up(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, _ev: &MouseUpEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let item_c = item_for_right.clone();
+                                        if item_c.is_live_tray {
+                                            let id_r = item_c.id.clone();
+                                            if systray::click_systray_item(&id_r, "right", false)
+                                                .unwrap_or(false)
+                                            {
+                                                hide_flyout_hwnd();
+                                                cx.notify();
+                                                return;
+                                            }
+                                        }
+                                        this.open_mode(FlyoutMode::TrayMenu(item_c), true, window, cx);
+                                    }),
+                                )
                                 .on_click(cx.listener(move |_this, _ev, _w, _cx| {
                                     hide_flyout_hwnd();
                                     let id_c = item_id.clone();
@@ -1413,6 +1439,86 @@ impl FlyoutView {
             })
     }
 
+    fn render_tray_menu(&mut self, item: TrayItem, _cx: &mut Context<Self>) -> impl IntoElement {
+        let title = if !item.tooltip.is_empty() {
+            item.tooltip.clone()
+        } else {
+            item.name.clone()
+        };
+        let open_pid = item.pid;
+        let open_exe = item.exe_path.clone();
+        let close_pid = item.pid;
+        let close_exe = item.exe_path.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x71717a))
+                    .child(truncate_str(&title, 26)),
+            )
+            .child(
+                div()
+                    .id("tray-ctx-open")
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .hover(|s| s.bg(rgb(0x18181b)))
+                    .text_xs()
+                    .text_color(rgb(0xf4f4f5))
+                    .on_click(move |_ev, _w, _cx| {
+                        hide_flyout_hwnd();
+                        let exe = open_exe.clone();
+                        std::thread::spawn(move || {
+                            let _ = systray::activate_systray_item(open_pid, &exe);
+                        });
+                    })
+                    .child("Abrir aplicativo"),
+            )
+            .child(
+                div()
+                    .id("tray-ctx-native")
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .hover(|s| s.bg(rgb(0x18181b)))
+                    .text_xs()
+                    .text_color(rgb(0xf4f4f5))
+                    .on_click(|_ev, _w, _cx| {
+                        hide_flyout_hwnd();
+                        std::thread::spawn(|| {
+                            systray::open_native_tray_overflow();
+                        });
+                    })
+                    .child("Bandeja nativa do Windows"),
+            )
+            .child(
+                div()
+                    .id("tray-ctx-close")
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .hover(|s| s.bg(rgb(0x3f1d24)))
+                    .text_xs()
+                    .text_color(rgb(0xfca5a5))
+                    .on_click(move |_ev, _w, _cx| {
+                        hide_flyout_hwnd();
+                        let exe = close_exe.clone();
+                        std::thread::spawn(move || {
+                            let _ = systray::close_systray_item(close_pid, &exe);
+                        });
+                    })
+                    .child("Encerrar aplicativo"),
+            )
+    }
+
     fn render_bar_menu(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_docked = self.cfg.mode == BarMode::Docked;
         div()
@@ -1656,6 +1762,7 @@ impl Render for FlyoutView {
                         FlyoutMode::ControlCenter => self.render_control_center(cx).into_any_element(),
                         FlyoutMode::Calendar => self.render_calendar(cx).into_any_element(),
                         FlyoutMode::AppMenu(ctx) => self.render_app_menu(ctx, cx).into_any_element(),
+                        FlyoutMode::TrayMenu(item) => self.render_tray_menu(item, cx).into_any_element(),
                         FlyoutMode::BarMenu => self.render_bar_menu(cx).into_any_element(),
                         FlyoutMode::WindowPreview(ctx) => {
                             self.render_window_preview(ctx, cx).into_any_element()
